@@ -23,14 +23,14 @@ dependencies = [
     "safetensors",
     "accelerate",
     # logging (ml_log used by the trainer / main_pytorch)
-    "tinker-cookbook>=0.4.3",
+    "tinker-cookbook>=0.7.1",
     "wandb>=0.28.0",
 ]
 
 [project.optional-dependencies]
-# Only needed to reproduce the original Tinker training path in scripts/ + notebooks.
+# The Tinker training path (main_tinker.py; the legacy scripts/ + notebooks too).
 tinker = [
-    "tinker>=0.22.7",
+    "tinker>=0.40.0",
 ]
 # tau2-bench RL environment (real tasks/tools/evaluator) + the litellm user-sim path.
 # Install into a dedicated venv while other runs use the base .venv:

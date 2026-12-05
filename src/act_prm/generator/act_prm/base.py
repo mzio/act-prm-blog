@@ -147,6 +147,21 @@ class ActPrmGenerator(HuggingFaceGenerator):
                 )
 
     # ------------------------------------------------------------------
+    # rollout setup (a Tinker subclass has no local model to switch)
+    # ------------------------------------------------------------------
+    def _begin_rollout(self) -> dict[str, Any]:
+        """Put the local model in eval mode for the E-step, and return what to restore."""
+        state = {"was_training": self.llm.model.training, "padding_side": copy(self.hf_tokenizer.padding_side)}
+        self.llm.model.eval()
+        return state
+
+    def _end_rollout(self, state: dict[str, Any]) -> None:
+        """Restore what `_begin_rollout` changed."""
+        self.hf_tokenizer.padding_side = state["padding_side"]
+        if state["was_training"]:
+            self.llm.model.train()
+
+    # ------------------------------------------------------------------
     # tokenization helpers
     # ------------------------------------------------------------------
     def _n_tokens(self, messages: list[dict[str, str]], **template_kwargs: Any) -> int:
@@ -467,9 +482,7 @@ class ActPrmGenerator(HuggingFaceGenerator):
         max_thought_tokens = kwargs.get("max_tokens") or self.max_thought_tokens
         temperature = kwargs.get("temperature") or self.thought_temperature
 
-        was_training = self.llm.model.training
-        self.llm.model.eval()
-        og_padding_side = copy(self.hf_tokenizer.padding_side)
+        rollout_state = self._begin_rollout()
 
         traj = env.get_trajectory(sample_id, split)
         messages = traj["messages"]
@@ -692,7 +705,5 @@ class ActPrmGenerator(HuggingFaceGenerator):
         self.replay_buffer.update_buffer_ds_and_df()
         self._write_generations(gen_records)
 
-        self.hf_tokenizer.padding_side = og_padding_side
-        if was_training:
-            self.llm.model.train()
+        self._end_rollout(rollout_state)
         return {"policy": all_groups}

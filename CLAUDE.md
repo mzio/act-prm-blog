@@ -21,14 +21,37 @@ their imports rewritten `strl.` → `act_prm.`. The Act-PRM-specific pieces are:
 - `src/act_prm/generator/act_prm/` — the EM E-step harness (`ActPrmGenerator`).
 - `src/act_prm/environments/act_prm_traces/` — logged action-only trajectories.
 
-The original **Tinker** training path still lives in `scripts/` +
-`notebooks/act_prm_tinker.ipynb` (unchanged, reference only); the didactic
-from-scratch PyTorch version is `notebooks/act_prm_transformers.ipynb`.
+The **Tinker** training path (`main_tinker.py`) runs the same `RLTrainer` loop with a
+Tinker-hosted LoRA, through subclasses of the PyTorch pieces:
+- `src/act_prm/llm_handlers/tinker.py` — `TinkerLLM`: renders chats into tokens (an assistant
+  turn can be prefilled, e.g. the action-first prompt), samples, and computes logprobs.
+- `src/act_prm/generator/act_prm/tinker.py` — `TinkerActPrmGenerator(ActPrmGenerator)`
+  (`act_prm_tinker`): overrides `_sample_thoughts` / `_score_thoughts` /
+  `_score_action_only`, and adds `thought_source` (`action_first` | `state` | `scheduled` with
+  `action_first_batches`) and `train_targets` (`state` | `both`: also train each thought's
+  action-first completion).
+- `src/act_prm/trainer/trainers/tinker.py` — `TinkerRLTrainer(RLTrainer)` (`tinker_rl`):
+  overrides the model hooks of `RLTrainer` (`_update`, `_save_checkpoint`, `_load_best`, ...)
+  with Tinker's `forward_backward` / `optim_step` and cookbook checkpoints.
+The older Tinker scripts in `scripts/` + `notebooks/act_prm_tinker.ipynb` stay as reference;
+the didactic from-scratch PyTorch version is `notebooks/act_prm_transformers.ipynb`.
 
 ## Commands
 
-- Setup: `uv sync`. (`uv sync --extra tinker` also installs the Tinker SDK for the
-  legacy `scripts/` path.)
+- Setup: `uv sync`. (`uv sync --extra tinker` also installs the Tinker SDK, for
+  `main_tinker.py` and the legacy `scripts/` path. Where `uv lock` cannot resolve the local
+  `tau2-bench` clone, use a separate venv: `uv venv .venv-tinker && uv pip install --python
+  .venv-tinker/bin/python -e . "tinker>=0.40.0"`.)
+- Train (Tinker LoRA, `TINKER_API_KEY` in `.env`): `python main_tinker.py [flags]`. Smoke test
+  on the local insurance traces (Inkling-2-Mini, free tier):
+  ```bash
+  .venv-tinker/bin/python main_tinker.py \
+    --env_config act_prm/snorkel_insurance --model_config tinker_inkling2mini_free \
+    --generator_config act_prm_tinker --trainer_config tinker_pg --replay_buffer_config default \
+    --num_trajectories 2 --eval_trajectories 1 --group_size 4 --batch_size 2 \
+    --max_steps_per_traj 2 --num_batches 3 --eval_every 1 \
+    --thought_source scheduled --action_first_batches 1 --train_targets both
+  ```
 - Train (PyTorch LoRA): `uv run python main_pytorch.py [flags]`. Offline smoke test:
   ```bash
   uv run python main_pytorch.py \
@@ -133,8 +156,12 @@ uncapped Act-PRM EM peaks ~72 GiB/run (one per GPU); cap with `--obs_max_chars` 
 - The env tokenizer is loaded from `pretrained_model_config` then overwritten with
   `llm.tokenizer` in `main_pytorch.py` — keep them consistent (same model).
 - `llm_handlers/__init__.py`, `generator/__init__.py`, `environments/__init__.py`
-  are **trimmed** registries (HF / Act-PRM only) — don't reintroduce the dropped
-  Claude/OpenAI/Meta/Tinker/AMI-bench branches from upstream `strl`.
+  are **trimmed** registries (HF / Act-PRM, plus the Act-PRM Tinker path above) — don't
+  reintroduce the other dropped Claude/OpenAI/Meta/AMI-bench branches from upstream `strl`.
+- The PyTorch `RLTrainer` / `ActPrmGenerator` reach the local model only through small hooks
+  (`_set_train_mode`, `_update`, `_save_checkpoint`, `_load_best`, `_free_memory`;
+  `_begin_rollout` / `_end_rollout`), which the Tinker subclasses override. Keep new model calls
+  behind a hook so both paths keep working.
 - Logging uses `tinker_cookbook.utils.ml_log` (local JSON under `--log_path`, plus
   W&B if `--project_name` / `WANDB_API_KEY` are set) — importing it does **not**
   require a Tinker API key.

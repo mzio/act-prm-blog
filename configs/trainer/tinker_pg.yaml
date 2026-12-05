@@ -1,0 +1,82 @@
+# Policy-gradient (EM M-step) trainer for Act-PRM.
+# Importance-weighted NLL over the (thought + action) tokens, weighted by the
+# group-normalized EM weights the act_prm generator stores as advantages.
+trainer_name: tinker_rl   # main_tinker.py: the RLTrainer loop with a Tinker LoRA (loss_fn: cross_entropy for SFT)
+supervised_fine_tuning: false
+balance_advantages: false
+
+model_name: null
+
+tool_call_kwargs:
+  tool_call_bos: "<tool_call>"
+  tool_call_eos: "</tool_call>"
+  tool_call_argname: "arguments"
+
+# Generation (E-step rollouts)
+num_batches: 200
+num_tries: null
+eval_num_tries: null
+max_tokens: 1024          # unused by act_prm (thought budget = generator.max_thought_tokens)
+temperature: 1.0
+max_input_id_len: null
+max_seq_len: 32768         # trainable sequences longer than this are skipped. Was 8192, which
+                           # silently dropped ~6% of episodes from the gradient (n_skipped_seq_len).
+                           # The OOM rationale was over-conservative: the backward runs ONE sequence
+                           # at a time (dataloader_batch_size=1 + grad accumulation), so a high cap
+                           # costs almost nothing. Observed max seq len is ~12.7k.
+
+batch_size: 8             # unique logged trajectories per training step
+group_size: 4             # candidate thoughts sampled per logged action (E-step group)
+eval_group_size: 1
+num_return_sequences: null
+
+# Training (M-step policy updates)
+learning_rate: 1e-4
+optimizer: null            # Tinker uses Adam (trainers/tinker.py)
+# Keep a numbered step_NNNN checkpoint each save_every batches (on Tinker), in
+# addition to the overwritten step_last. Without this an early good checkpoint is lost.
+keep_step_checkpoints: true
+discount_factor: 1.0      # no discounting. For Act-PRM EM this is unused (single-step
+                          # episodes; advantages are the precomputed EM weights). For RLVR
+                          # the generator config governs, but keep this 1.0 too so no 0.9
+                          # can leak into a multi-step credit assignment.
+loss_fn: "importance_sampling"
+num_substeps: 1
+mini_batch_size: null
+dataloader_batch_size: 1
+# Keep all group samples for PG (em/grpo advantages weight them). Set true to drop
+# exact-zero-advantage samples (e.g. em thoughts clamped to 0) to save compute.
+drop_zero_advantage: false
+
+compute_post_kl: false
+kl_penalty_coef: 0.0
+kl_discount_factor: 0.0
+
+# --no_train: generate + save thoughts (generations.jsonl) WITHOUT a PG step — a
+# "relabel pass" to produce the thought corpus over the whole split.
+no_train: false
+
+# Checkpointing / eval
+eval_every: 10
+save_every: 20
+no_initial_eval: false
+best_metric: "final_reward"   # mean held-out p(x | s, z)
+# RL/SFT early-stop: stop if best_metric hasn't improved for this many EVAL checks
+# (0 = off). best_metric=final_reward (eval RL reward, higher=better).
+early_stop_patience: 5
+
+# Rollout saving (disabled by default)
+save_rollouts_every: 0
+num_tasks_per_save: null
+save_rollouts_to_hub: false   # don't auto-push per-try rollouts to the HF Hub
+
+# Other
+base_url: null
+log_path: "./logs"
+load_checkpoint_path: null
+checkpoint_path: "./checkpoints"
+
+push_to_hub: false
+
+wandb_project: null
+wandb_name: null

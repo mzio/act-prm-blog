@@ -3,7 +3,7 @@ Generators (rollout harnesses) for LLM-based training.
 
 Lean Act-PRM fork of ``strl.generator``: the registry keeps only the local
 HuggingFace paths — the base env-rollout generator (``hf``) and the Act-PRM EM
-harness (``act_prm``).
+harness (``act_prm``) — plus the Act-PRM EM harness on Tinker (``act_prm_tinker``).
 """
 
 from collections.abc import Callable
@@ -29,6 +29,11 @@ def get_generator_constructor(
         from .act_prm.base import ActPrmGenerator
 
         return partial(ActPrmGenerator, **kwargs)
+
+    if name in ["act_prm_tinker"]:
+        from .act_prm.tinker import TinkerActPrmGenerator
+
+        return partial(TinkerActPrmGenerator, **kwargs)
 
     if name in ["huggingface", "hf"]:
         from .huggingface.base import HuggingFaceGenerator

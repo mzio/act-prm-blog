@@ -37,6 +37,12 @@ def get_trainer(name: str, **kwargs: Any) -> Any:
 
         return SFTFlatTrainer(**kwargs)
 
+    if name == "tinker_rl":
+        # The RL loop with a Tinker LoRA (trainers/tinker.py). Set loss_fn: cross_entropy for SFT.
+        from .trainers.tinker import TinkerRLTrainer
+
+        return TinkerRLTrainer(**kwargs)
+
     raise NotImplementedError(f"Trainer {name} not implemented")
 
 

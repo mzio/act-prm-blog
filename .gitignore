@@ -241,3 +241,6 @@ data/snorkel_insurance/tool_data/
 
 # cron completion markers (runtime state, not source)
 .guard_markers/
+
+# Extra venvs (e.g., .venv-tinker, .venv-tau2)
+.venv-*

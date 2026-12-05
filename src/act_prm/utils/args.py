@@ -322,6 +322,13 @@ def get_args() -> argparse.Namespace:
     )
     parser.add_argument("--length_penalty", type=float, default=None, help="Act-PRM thought length penalty (lambda)")
     parser.add_argument("--max_thought_tokens", type=int, help="Act-PRM max thought tokens (length-penalty budget)")
+    # Tinker Act-PRM (act_prm_tinker generator, main_tinker.py)
+    parser.add_argument("--thought_source", type=str, choices=["action_first", "state", "scheduled"],
+                        help="Where thoughts come from: the action-first reversal prompt, the state-conditioned policy, or action-first for --action_first_batches then state")
+    parser.add_argument("--action_first_batches", type=int, help="With --thought_source scheduled: batches that sample thoughts action-first")
+    parser.add_argument("--train_targets", type=str, choices=["state", "both"],
+                        help="Train (thought + action) given the state, or also each thought's action-first completion")
+    parser.add_argument("--loss_fn", type=str, choices=["importance_sampling", "ppo", "cross_entropy"], help="Tinker loss")
     parser.add_argument(
         "--reward_method",
         type=str,

@@ -180,6 +180,79 @@ class RLTrainer(BaseTrainer):
         """
         return {}
 
+    # ------------------------------------------------------------------
+    # Model-specific hooks (a Tinker subclass overrides these)
+    # ------------------------------------------------------------------
+    def _set_train_mode(self, llm: Any, training: bool) -> None:
+        """Switch the local model between train and eval mode."""
+        llm.model.train() if training else llm.model.eval()
+
+    def _is_training(self, llm: Any) -> bool:
+        """Return whether the local model is in train mode."""
+        return bool(llm.model.training)
+
+    def _save_checkpoint(self, llm: Any, path: str) -> None:
+        """Save the LoRA weights to ``path``."""
+        save_lora(llm.model, path)
+
+    def _load_best(self, llm: Any) -> Any:
+        """Load the best checkpoint's LoRA weights, and return the LLM."""
+        llm.model = load_lora(llm.model, self.best_checkpoint_path)
+        return llm
+
+    def _free_memory(self) -> None:
+        """Release cached GPU memory."""
+        torch.cuda.empty_cache()
+
+    def _update(
+        self,
+        llm: Any,
+        optimizer: Any,
+        train_trajectories: list[Any],
+        batch_idx: int,
+        metrics: dict[str, Any],
+        hf_tokenizer: Any,
+        dataloader_batch_size: int,
+        num_substeps: int,
+        cfg: Any,
+    ) -> None:
+        """One policy update on the step's trajectories (minibatches, loss, optimizer steps)."""
+        train_loader, _minibatch_metrics = self.prepare_minibatch(
+            new_trajectories=train_trajectories,
+            hf_tokenizer=hf_tokenizer,
+            batch_size=dataloader_batch_size,
+            shuffle=True,
+            batch_idx=batch_idx,  # for debugging
+            max_seq_len=cfg.get("max_seq_len", 32768),
+            drop_zero_advantage=cfg.get("drop_zero_advantage", False),
+            train_action_only=cfg.get("train_action_only", False),
+        )
+        metrics.update(_minibatch_metrics)  # empty {} for now
+
+        # For now, auto-calculate gradient accumulation steps based on num_substeps
+        gradient_accumulation_steps = max(1, len(train_loader) // num_substeps)
+        pbar_substep = tqdm(total=num_substeps, desc="Number of substeps", colour="blue", position=2)
+        pbar_dataloader = tqdm(train_loader, desc="Dataloader batches", colour="cyan", position=3)
+
+        for mini_batch_idx, mini_batch in enumerate(pbar_dataloader):
+            # Sanity-check model inputs
+            if mini_batch_idx == 0 or (mini_batch_idx + 1) % 10 == 0:
+                self._check_model_inputs(mini_batch, hf_tokenizer, cfg)
+
+            loss_metrics = self.compute_loss(llm.model, mini_batch, fp32_loss=self.fp32_loss)
+            loss = loss_metrics["loss"]
+            loss = loss / gradient_accumulation_steps
+            loss.backward()
+
+            if (mini_batch_idx + 1) % gradient_accumulation_steps == 0:
+                optimizer.step()
+                optimizer.zero_grad()
+                pbar_substep.update(1)
+
+            loss_metrics = {f"train/{k}": get_item(v) for k, v in loss_metrics.items()}
+            metrics.update(loss_metrics)
+            pbar_dataloader.set_postfix(**loss_metrics)
+
     def _dispatch_rollouts(self, **kwargs):
         """Hook for subclasses: which run_rollouts variant to call.
 
@@ -255,7 +328,7 @@ class RLTrainer(BaseTrainer):
             if batch_idx == 0 and cfg.get("no_initial_eval", False) and not _is_last:
                 _is_eval_step = False
             if _is_eval_step:
-                llm.model.eval()
+                self._set_train_mode(llm, False)
                 eval_rollout_metrics = {}
                 for eval_split in getattr(eval_env, "eval_splits", ["eval"]):
                     with timed(f"run_evals_{eval_split}", metrics):
@@ -304,7 +377,7 @@ class RLTrainer(BaseTrainer):
                 if is_better(last_metric, self.best_metric, self.best_metric_name):
                     self.best_metric = last_metric
                     self.best_metric_step = batch_idx
-                    save_lora(llm.model, self.best_checkpoint_path)
+                    self._save_checkpoint(llm, self.best_checkpoint_path)
                     logger.info(
                         f"RL EVAL (Step {batch_idx}): Updated best metric to {last_metric} at step {batch_idx}"
                     )
@@ -426,48 +499,15 @@ class RLTrainer(BaseTrainer):
 
             # 2. Update policy LLM with generated rollouts
             _t_optim = time.time()
-            llm.model.train()
+            self._set_train_mode(llm, True)
 
             train_trajectories = []  # Get the trajectories we'll train on
             for k, v in new_trajectories.items():
                 if k.startswith("policy"):
                     train_trajectories.extend(v)
 
-            train_loader, _minibatch_metrics = self.prepare_minibatch(
-                new_trajectories=train_trajectories,
-                hf_tokenizer=hf_tokenizer,
-                batch_size=dataloader_batch_size,
-                shuffle=True,
-                batch_idx=batch_idx,  # for debugging
-                max_seq_len=cfg.get("max_seq_len", 32768),
-                drop_zero_advantage=cfg.get("drop_zero_advantage", False),
-                train_action_only=cfg.get("train_action_only", False),
-            )
-            metrics.update(_minibatch_metrics)  # empty {} for now
-
-            # For now, auto-calculate gradient accumulation steps based on num_substeps
-            gradient_accumulation_steps = max(1, len(train_loader) // num_substeps)
-            pbar_substep = tqdm(total=num_substeps, desc="Number of substeps", colour="blue", position=2)
-            pbar_dataloader = tqdm(train_loader, desc="Dataloader batches", colour="cyan", position=3)
-
-            for mini_batch_idx, mini_batch in enumerate(pbar_dataloader):
-                # Sanity-check model inputs
-                if mini_batch_idx == 0 or (mini_batch_idx + 1) % 10 == 0:
-                    self._check_model_inputs(mini_batch, hf_tokenizer, cfg)
-
-                loss_metrics = self.compute_loss(llm.model, mini_batch, fp32_loss=self.fp32_loss)
-                loss = loss_metrics["loss"]
-                loss = loss / gradient_accumulation_steps
-                loss.backward()
-
-                if (mini_batch_idx + 1) % gradient_accumulation_steps == 0:
-                    optimizer.step()
-                    optimizer.zero_grad()
-                    pbar_substep.update(1)
-
-                loss_metrics = {f"train/{k}": get_item(v) for k, v in loss_metrics.items()}
-                metrics.update(loss_metrics)
-                pbar_dataloader.set_postfix(**loss_metrics)
+            self._update(llm, optimizer, train_trajectories, batch_idx, metrics, hf_tokenizer,
+                         dataloader_batch_size, num_substeps, cfg)
 
             metrics["time/optim"] = time.time() - _t_optim
 
@@ -476,7 +516,7 @@ class RLTrainer(BaseTrainer):
             # eval-improvement. Resume by starting from step_last (--lora_checkpoint_path).
             _save_every = int(cfg.get("save_every", 0) or 0)
             if _save_every > 0 and ((batch_idx + 1) % _save_every == 0 or _is_last):
-                save_lora(llm.model, self.last_checkpoint_path)
+                self._save_checkpoint(llm, self.last_checkpoint_path)
                 logger.info(
                     "Saved rolling checkpoint (step %d) -> %s", batch_idx, self.last_checkpoint_path
                 )
@@ -490,7 +530,7 @@ class RLTrainer(BaseTrainer):
                 if cfg.get("keep_step_checkpoints", True):
                     _snap = join(self.checkpoint_path, f"step_{batch_idx + 1:04d}")
                     os.makedirs(_snap, exist_ok=True)
-                    save_lora(llm.model, _snap)
+                    self._save_checkpoint(llm, _snap)
                     logger.info("Saved numbered snapshot -> %s", _snap)
 
             # Log metrics
@@ -504,11 +544,10 @@ class RLTrainer(BaseTrainer):
                 for k, v in metrics.items():
                     print(k, type(v))
                 # headless-safe: a metric-logging failure must not kill training
-            torch.cuda.empty_cache()
+            self._free_memory()
 
         # Load best model checkpoint
-        llm.model = load_lora(llm.model, self.best_checkpoint_path)
-        return llm
+        return self._load_best(llm)
 
     def generate_and_save_trajectories(
         self,
@@ -538,8 +577,8 @@ class RLTrainer(BaseTrainer):
         split = split or "train"
 
         env.split = split
-        was_training = copy(llm.model.training)
-        llm.model.eval()
+        was_training = self._is_training(llm)
+        self._set_train_mode(llm, False)
 
         logger.info("Generating trajectories for all %d tasks in the environment", len(env))
         _, new_trajectories = self._dispatch_rollouts(
@@ -611,7 +650,7 @@ class RLTrainer(BaseTrainer):
             # SFT source anyway; a failed Hub push must not stall the relabel pass.
 
         if was_training:
-            llm.model.train()
+            self._set_train_mode(llm, True)
 
         return new_trajectories[trajectory_key]
 

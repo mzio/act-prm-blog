@@ -1,0 +1,8 @@
+# Inkling-2-Mini on Tinker's free tier (main_tinker.py). The policy is a LoRA trained on Tinker.
+name: "tinker"
+model_name: "thinkingmachines/Inkling-2-Mini:peft:65536:free"
+renderer_name: null         # null: the model's recommended renderer ("tml_v0")
+max_context_length: 65536
+effort: null                # Act-PRM prompts prefill the assistant turn, so the model writes text, not thinking
+request_timeout: 1800
+lora_rank: 32

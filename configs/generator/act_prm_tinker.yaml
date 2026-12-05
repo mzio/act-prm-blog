@@ -1,0 +1,47 @@
+# Act-PRM EM harness (E-step): sample candidate thoughts behind each logged
+# action, score them by the length-penalized action likelihood p(x | s, z), and
+# emit group-normalized EM weights as advantages for the PG (M-step) trainer.
+name: "act_prm_tinker"
+
+enable_thinking: false
+verbose: false
+
+# Thought sampling (E-step)
+max_thought_tokens: 96      # length-penalty budget + max new tokens per thought
+thought_temperature: 1.0
+use_fewshot: true           # seed the reversal format with one worked example
+max_steps_per_traj: null    # null -> use the environment's max_steps_per_traj
+
+# Reward / EM weighting
+reward_method: "penalty"    # "penalty": p(x|s,z) - lambda * len_frac ; "lift": per-token likelihood + shortest-among-best
+length_penalty: 0.15        # lambda (used by reward_method: penalty)
+select_epsilon: 0.05        # reward_method: lift — likelihood tolerance for the shortest-thought selection
+lift_c: 4.0                 # reward_method: lift — length denominator constant
+
+# How per-candidate rewards become EpisodeStep advantages (composes with the trainer:
+# pg = importance-weighted PG; sft = plain weighted CE):
+#   em       -> clamped, group-normalized EM weights (EM/RL default)
+#   best     -> 1.0 on the best thought only (MLE SFT on argmax)
+#   top_half -> 1.0 on the better half by reward (all "positive")
+#   uniform  -> 1.0 on every thought
+#   grpo     -> mean-centered reward (r - mean), optionally /std (top-half positive)
+advantage_mode: "em"
+grpo_normalize: true        # advantage_mode: grpo — divide mean-centered reward by std
+
+# Score p(x|s,z) with the frozen base model (LoRA disabled) instead of the current
+# policy. Better aligned when the thoughts will SFT the base model; datum
+# old_logprobs stay the policy's. Costs a second scoring forward. Empirical — try both.
+score_with_base: false
+
+# infer_thoughts=false -> actions-only baseline (no thoughts; train on state->action, adv 1.0)
+infer_thoughts: true
+save_generations: true      # append every generation group (thoughts, rewards, advantages) to <log_path>/generations.jsonl
+
+# --- Tinker (act_prm_tinker): where thoughts come from, and what trains -----------------
+# Thoughts from the action-first prompt for N batches, then on-policy:
+#   thought_source: scheduled, action_first_batches: N, train_targets: state
+# Joint: thoughts from the action-first prompt, trained both ways:
+#   thought_source: action_first, train_targets: both
+thought_source: "action_first"   # action_first | state | scheduled
+action_first_batches: 0          # with scheduled: batches 0..N-1 sample action-first
+train_targets: "state"           # state | both (also train each thought's action-first completion)
