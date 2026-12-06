@@ -14,6 +14,12 @@ generation logs) and replaces its three model calls:
    policy samples), and return the policy's logprobs over the (thought + action) span for the M-step
 3. `_score_action_only`: the actions-only baseline (the same, without a thought)
 
+With `thought_format: native` (and `thought_source: state`), the thought is the model's own chain of
+thought: we sample the model's turn with thinking on, keep the thinking (stopped at its end), and
+score p(action | state, thinking) with the action as the text that follows the thinking. Pair any
+format with `score_with_base` to score with the frozen base model, so the policy cannot raise its
+own reward by predicting actions better without better thoughts.
+
 With `train_targets: both`, each thought also trains its action-first completion: the reversal
 prompt, then the sampled thought, with the same advantage as its (thought + action) step. The two
 training schedules:
@@ -41,6 +47,7 @@ from .prompts import THOUGHT_BOS, THOUGHT_EOS, build_thought_prompt_messages
 logger = logging.getLogger(__name__)
 
 THOUGHT_SOURCES = ("action_first", "state", "scheduled")
+THOUGHT_FORMATS = ("prompted", "native")
 TRAIN_TARGETS = ("state", "both")
 
 
@@ -69,6 +76,7 @@ class TinkerActPrmGenerator(ActPrmGenerator):
         action_first_batches: int = 0,
         train_targets: str = "state",
         eval_thought_source: str = "state",
+        thought_format: str = "prompted",
         **kwargs: Any,
     ) -> None:
         """
@@ -78,6 +86,8 @@ class TinkerActPrmGenerator(ActPrmGenerator):
             thought_source (str): "action_first", "state" or "scheduled" (see the module docstring).
             action_first_batches (int): With "scheduled", batches 0..N-1 sample action-first.
             train_targets (str): "state" or "both".
+            thought_format (str): "prompted" (a "<thought>" narrative in the text turn) or "native"
+                (the model's own thinking; needs `thought_source: state`).
             eval_thought_source (str): Where eval thoughts come from. "state" (default) measures what
                 training targets, p(action | state, thought from the policy), whatever the schedule.
             *args, **kwargs: Arguments for `ActPrmGenerator`.
@@ -91,12 +101,18 @@ class TinkerActPrmGenerator(ActPrmGenerator):
             raise ValueError(f"thought_source must be one of {THOUGHT_SOURCES}, got {thought_source!r}")
         if train_targets not in TRAIN_TARGETS:
             raise ValueError(f"train_targets must be one of {TRAIN_TARGETS}, got {train_targets!r}")
+        if thought_format not in THOUGHT_FORMATS:
+            raise ValueError(f"thought_format must be one of {THOUGHT_FORMATS}, got {thought_format!r}")
+        if thought_format == "native" and (thought_source != "state" or train_targets != "state"):
+            raise ValueError("thought_format: native samples thoughts from the state only: set thought_source and train_targets to 'state'")
         if not isinstance(self.llm, TinkerLLM):
             raise TypeError(f"TinkerActPrmGenerator needs a TinkerLLM, got {type(self.llm).__name__}")
         self.thought_source = thought_source
         self.action_first_batches = int(action_first_batches)
         self.train_targets = train_targets
         self.eval_thought_source = eval_thought_source
+        self.thought_format = thought_format
+        self._thinking_tokens: list[list[int]] = []  # The last sampled thoughts' thinking tokens ("native")
         self._batch_id = 0
         self._split = "train"
         self._samples: list[dict[str, Any]] = []  # Each step's sampled thoughts, for train_targets "both"
@@ -153,6 +169,8 @@ class TinkerActPrmGenerator(ActPrmGenerator):
         Returns:
             tuple[list[str], list[int]]: The thoughts, and their token counts.
         """
+        if self.thought_format == "native":
+            return self._sample_thinking(state_messages, group_size, max_tokens, temperature)
         source = self.get_thought_source(self._batch_id)
         if source == "action_first":
             messages = build_thought_prompt_messages(state_messages, target_action, committed, use_fewshot=self.use_fewshot)
@@ -207,9 +225,63 @@ class TinkerActPrmGenerator(ActPrmGenerator):
             tuple: the likelihoods, the policy's logprobs over each (thought + action) span, the full
             token ids, and the state's length.
         """
+        if self.thought_format == "native":
+            return self._score_thinking(system_prompt, state_messages, thoughts, target_action)
         turns = [[get_thought_text(z), target_action] for z in thoughts]
         gen_logprobs, reward_logprobs, tokens, state_len, n_actions = self._score(system_prompt, state_messages, turns)
         likelihoods = [float(np.exp(np.mean(lps[-n:]))) for lps, n in zip(reward_logprobs, n_actions)]
+        return likelihoods, gen_logprobs, tokens, state_len
+
+    # -----------------------------------
+    # Native thinking (thought_format: native)
+    # -----------------------------------
+    def _sample_thinking(
+        self, state_messages: list[dict[str, str]], group_size: int, max_tokens: int, temperature: float,
+    ) -> tuple[list[str], list[int]]:
+        """
+        Sample the model's own thinking given the state: its turn, with thinking on, stopped at the
+        end of the thinking. A turn that skips thinking gives "(no thought)".
+
+        Returns:
+            tuple[list[str], list[int]]: The thinking texts, and their token counts.
+        """
+        prompt = self.llm.render_prompt(state_messages)
+        samples = self.llm.sample_tokens(prompt, num_samples=group_size, max_tokens=max_tokens,
+                                         temperature=temperature, stop=[self.llm.end_message])
+        header = self.llm.thinking_header
+        self._thinking_tokens = []
+        thoughts, thought_lens = [], []
+        for tokens, _ in samples:
+            tokens = list(tokens)
+            thinking = tokens[len(header):] if tokens[:len(header)] == header else []
+            if thinking and thinking[-1] == self.llm.end_message:
+                thinking = thinking[:-1]
+            self._thinking_tokens.append(thinking)
+            thoughts.append(self.llm.decode(thinking).strip() or "(no thought)")
+            thought_lens.append(len(thinking))
+        return thoughts, thought_lens
+
+    def _score_thinking(
+        self, system_prompt: str, state_messages: list[dict[str, str]], thoughts: list[str], target_action: str,
+    ) -> tuple[list[float], list[list[float]], list[list[int]], int]:
+        """
+        Score p(action | state, thinking): the state, the model's thinking turn (its sampled tokens),
+        then a text turn with the action.
+
+        Returns:
+            tuple: as `_score_thoughts`.
+        """
+        state = [{"role": "system", "content": system_prompt}] + [m for m in state_messages if m["role"] != "system"]
+        prompt = self.llm.render_prompt(state)
+        thinking = self._thinking_tokens if len(self._thinking_tokens) == len(thoughts) else [self.llm.encode(z) for z in thoughts]
+        action = self.llm.encode(target_action) + self.llm.assistant_end
+        tokens = [prompt + self.llm.thinking_header + list(t) + [self.llm.end_message] + self.llm.assistant_header + action
+                  for t in thinking]
+        state_len, n_action = len(prompt), len(action)
+        policy = self.llm.compute_logprobs_many(tokens)
+        reward = self.llm.compute_logprobs_many(tokens, use_base=True) if self.score_with_base else policy
+        gen_logprobs = [[float(lp) for lp in lps[state_len:]] for lps in policy]
+        likelihoods = [float(np.exp(np.mean([float(lp) for lp in lps[-n_action:]]))) for lps in reward]
         return likelihoods, gen_logprobs, tokens, state_len
 
     def _score_action_only(

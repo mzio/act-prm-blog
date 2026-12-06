@@ -1,0 +1,9 @@
+# Inkling-2-Mini (free tier) with a low thinking effort, for thought_format: native (the model's
+# own chain of thought is the thought; keep it short enough for max_thought_tokens)
+name: "tinker"
+model_name: "thinkingmachines/Inkling-2-Mini:peft:65536:free"
+renderer_name: null
+max_context_length: 65536
+effort: 0.1
+request_timeout: 1800
+lora_rank: 32

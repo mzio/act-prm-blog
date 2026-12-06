@@ -33,6 +33,7 @@ from .base import LLM
 
 # The special tokens that open and close an assistant turn in Inkling's `tml_v0` renderer
 ASSISTANT_HEADER = ("message_model", "content_text")
+THINKING_HEADER = ("message_model", "content_thinking")
 ASSISTANT_END = ("end_message", "content_model_end_sampling")
 
 
@@ -81,6 +82,8 @@ class TinkerLLM(LLM):
         self.base_sampling_client: tinker.SamplingClient | None = None
         special = self.tokenizer.tml_tokenizer.encode_special
         self.assistant_header = [int(special(name)) for name in ASSISTANT_HEADER]
+        self.thinking_header = [int(special(name)) for name in THINKING_HEADER]
+        self.end_message = int(special("end_message"))
         self.assistant_end = [int(special(name)) for name in ASSISTANT_END]
 
     # -----
@@ -188,7 +191,7 @@ class TinkerLLM(LLM):
         num_samples: int = 1,
         max_tokens: int = 256,
         temperature: float = 1.0,
-        stop: list[str] | None = None,
+        stop: list[str] | list[int] | None = None,
     ) -> list[tuple[list[int], list[float]]]:
         """
         Sample completions of a prompt.
@@ -198,7 +201,8 @@ class TinkerLLM(LLM):
             num_samples (int): Completions to sample.
             max_tokens (int): Most tokens per completion.
             temperature (float): Sampling temperature.
-            stop (list[str] | None): Stop strings. None stops where the renderer ends a turn.
+            stop (list[str] | list[int] | None): Stop strings or stop token ids. None stops where the
+                renderer ends a turn.
 
         Returns:
             list[tuple[list[int], list[float]]]: Each completion's tokens and their logprobs.
