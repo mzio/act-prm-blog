@@ -71,6 +71,8 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--obs_max_chars", type=int, default=4000, help="Cap on each tool result, as in training")
     parser.add_argument("--format_hint", action="store_true",
                         help="Append the tools and the <tool_call> format to the system prompt (for untrained models)")
+    parser.add_argument("--judge_model", default="claude-sonnet-5-5",
+                        help="The Claude judge (the gym config's claude-sonnet-4-5 is no longer served)")
     parser.add_argument("--max_turns", type=int, default=28)
     parser.add_argument("--max_tokens", type=int, default=1024, help="Most tokens per assistant turn")
     parser.add_argument("--temperature", type=float, default=1.0)
@@ -163,6 +165,19 @@ def run_rollout(get_env: Any, llm: TinkerLLM, system_prompt: str, sample_id: int
     }
 
 
+def check_judge(env: Any) -> None:
+    """
+    Raise if the judge does not grade a question's own reference answer as correct (a judge that
+    fails, e.g. on a model it cannot reach, grades every answer wrong).
+    """
+    state = env.reset(sample_id=0)
+    correct, text = env.grader_model(question=state.question, correct_answer=state.answer, response=state.answer,
+                                     sample_id=0, generation_id=0, split="eval")
+    if not correct:
+        raise RuntimeError(f"The judge failed on a reference answer: {str(text)[:300]}")
+    print("Judge check passed: it grades a reference answer as correct")
+
+
 def get_pass_at_k(n: int, c: int, k: int) -> float:
     """
     Return the unbiased pass@k estimate from n rollouts with c correct.
@@ -207,6 +222,7 @@ def main() -> None:
     env_cfg.eval_task_ids = task_ids
     env_cfg.train_task_ids = []
     env_cfg.max_turns = args.max_turns
+    env_cfg.grader_model_config.model_config.model = args.judge_model
     local = threading.local()
 
     def get_env() -> Any:
@@ -217,6 +233,7 @@ def main() -> None:
         return local.env
 
     env = get_env()
+    check_judge(env)
     with open("data/snorkel_insurance_split/train.json") as file:
         system_prompt = json.load(file)[0]["system_prompt"]
     if args.format_hint:
@@ -257,6 +274,7 @@ def main() -> None:
             record["sampler_path"] = sampler_path
             record["hide_observations"] = args.hide_observations
             record["format_hint"] = args.format_hint
+            record["judge_model"] = args.judge_model
             with lock, open(out_path, "a") as file:
                 file.write(json.dumps(record) + "\n")
             records.append(record)
