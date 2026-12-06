@@ -45,3 +45,4 @@ save_generations: true      # append every generation group (thoughts, rewards, 
 thought_source: "action_first"   # action_first | state | scheduled
 action_first_batches: 0          # with scheduled: batches 0..N-1 sample action-first
 train_targets: "state"           # state | both (also train each thought's action-first completion)
+eval_thought_source: "state"     # evals measure p(action | state, policy thought), whatever the schedule

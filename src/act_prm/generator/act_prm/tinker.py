@@ -68,6 +68,7 @@ class TinkerActPrmGenerator(ActPrmGenerator):
         thought_source: str = "action_first",
         action_first_batches: int = 0,
         train_targets: str = "state",
+        eval_thought_source: str = "state",
         **kwargs: Any,
     ) -> None:
         """
@@ -77,6 +78,8 @@ class TinkerActPrmGenerator(ActPrmGenerator):
             thought_source (str): "action_first", "state" or "scheduled" (see the module docstring).
             action_first_batches (int): With "scheduled", batches 0..N-1 sample action-first.
             train_targets (str): "state" or "both".
+            eval_thought_source (str): Where eval thoughts come from. "state" (default) measures what
+                training targets, p(action | state, thought from the policy), whatever the schedule.
             *args, **kwargs: Arguments for `ActPrmGenerator`.
 
         Raises:
@@ -93,7 +96,9 @@ class TinkerActPrmGenerator(ActPrmGenerator):
         self.thought_source = thought_source
         self.action_first_batches = int(action_first_batches)
         self.train_targets = train_targets
+        self.eval_thought_source = eval_thought_source
         self._batch_id = 0
+        self._split = "train"
         self._samples: list[dict[str, Any]] = []  # Each step's sampled thoughts, for train_targets "both"
 
     # -------------
@@ -109,8 +114,11 @@ class TinkerActPrmGenerator(ActPrmGenerator):
 
     def get_thought_source(self, batch_id: int) -> str:
         """
-        Return where this batch's thoughts come from ("action_first" or "state").
+        Return where this batch's thoughts come from ("action_first" or "state"). Evals use
+        `eval_thought_source`.
         """
+        if self._split != "train" and self.eval_thought_source in ("action_first", "state"):
+            return self.eval_thought_source
         if self.thought_source == "scheduled":
             return "action_first" if batch_id < self.action_first_batches else "state"
         return self.thought_source
@@ -121,6 +129,7 @@ class TinkerActPrmGenerator(ActPrmGenerator):
         thought's action-first completion to its step's group.
         """
         self._batch_id = int(kwargs.get("batch_id", 0) or 0)
+        self._split = kwargs.get("split", "train")
         result = super().do_group_rollout(**kwargs)
         if self.train_targets == "both":
             self._add_action_first_steps(result["policy"])
