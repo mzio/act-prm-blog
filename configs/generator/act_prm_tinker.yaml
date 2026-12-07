@@ -47,3 +47,5 @@ action_first_batches: 0          # with scheduled: batches 0..N-1 sample action-
 train_targets: "state"           # state | both (also train each thought's action-first completion)
 eval_thought_source: "state"     # evals measure p(action | state, policy thought), whatever the schedule
 thought_format: "prompted"       # prompted (<thought> narrative) | native (the model's own thinking; needs thought_source: state)
+thought_prompt_style: "default"  # default | reflect (concisely note what the latest tool result showed, then why)
+thoughts_in_context: false       # true -> past turns show their chosen thought before the action (train and eval)

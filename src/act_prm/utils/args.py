@@ -328,6 +328,10 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--action_first_batches", type=int, help="With --thought_source scheduled: batches that sample thoughts action-first")
     parser.add_argument("--thought_format", type=str, choices=["prompted", "native"],
                         help="The thought: a prompted <thought> narrative, or the model's own thinking (native; needs --thought_source state)")
+    parser.add_argument("--thought_prompt_style", type=str, choices=["default", "reflect"],
+                        help="Action-first prompt: default, or reflect (concisely note what the latest tool result showed, then why)")
+    parser.add_argument("--thoughts_in_context", action=argparse.BooleanOptionalAction, default=None,
+                        help="Show past steps' chosen thoughts before their actions in the state (train and eval)")
     parser.add_argument("--train_targets", type=str, choices=["state", "both"],
                         help="Train (thought + action) given the state, or also each thought's action-first completion")
     parser.add_argument("--loss_fn", type=str, choices=["importance_sampling", "ppo", "cross_entropy"], help="Tinker loss")

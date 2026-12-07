@@ -487,6 +487,7 @@ class ActPrmGenerator(HuggingFaceGenerator):
         traj = env.get_trajectory(sample_id, split)
         messages = traj["messages"]
         system_prompt = traj["system_prompt"]
+        self._system_prompt = system_prompt  # For subclasses whose hooks need it (e.g., to sample from the state)
         obs_max_chars = getattr(env, "obs_max_chars", 2000)
         first_obs_to_show = getattr(env, "first_obs_to_show", 1)
         last_obs_to_show = getattr(env, "last_obs_to_show", 1)

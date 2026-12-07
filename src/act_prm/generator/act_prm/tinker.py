@@ -42,7 +42,7 @@ from act_prm.llm_handlers.tinker import TinkerLLM
 from act_prm.replay_buffer.types import Trajectory, TrajectoryGroup
 
 from .base import ActPrmGenerator
-from .prompts import THOUGHT_BOS, THOUGHT_EOS, build_thought_prompt_messages
+from .prompts import THOUGHT_BOS, THOUGHT_EOS, THOUGHT_PROMPT_STYLES, build_thought_prompt_messages
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +56,21 @@ def get_thought_text(thought: str) -> str:
     Return a thought as it appears in the assistant turn, before the action.
     """
     return f"{THOUGHT_BOS}\n{thought}\n{THOUGHT_EOS}\n\n"
+
+
+def get_state_with_thoughts(state_messages: list[dict[str, str]], thoughts: list[str]) -> list[dict[str, str]]:
+    """
+    Return the state with each past assistant turn's thought before its action, as the policy writes
+    a turn ("<thought>...</thought>" then the tool call). Turns past the last thought stay as they are.
+    """
+    out, i = [], 0
+    for message in state_messages:
+        message = dict(message)
+        if message["role"] == "assistant" and i < len(thoughts):
+            message["content"] = get_thought_text(thoughts[i]) + message["content"]
+            i += 1
+        out.append(message)
+    return out
 
 
 class TinkerActPrmGenerator(ActPrmGenerator):
@@ -77,6 +92,8 @@ class TinkerActPrmGenerator(ActPrmGenerator):
         train_targets: str = "state",
         eval_thought_source: str = "state",
         thought_format: str = "prompted",
+        thought_prompt_style: str = "default",
+        thoughts_in_context: bool = False,
         **kwargs: Any,
     ) -> None:
         """
@@ -88,6 +105,10 @@ class TinkerActPrmGenerator(ActPrmGenerator):
             train_targets (str): "state" or "both".
             thought_format (str): "prompted" (a "<thought>" narrative in the text turn) or "native"
                 (the model's own thinking; needs `thought_source: state`).
+            thought_prompt_style (str): The action-first prompt: "default", or "reflect" (each thought
+                notes concisely what the latest tool result showed, then why the action comes next).
+            thoughts_in_context (bool): Show each past step's chosen thought before its action in the
+                state, for sampling, scoring, and training (else past turns hold only their actions).
             eval_thought_source (str): Where eval thoughts come from. "state" (default) measures what
                 training targets, p(action | state, thought from the policy), whatever the schedule.
             *args, **kwargs: Arguments for `ActPrmGenerator`.
@@ -105,6 +126,10 @@ class TinkerActPrmGenerator(ActPrmGenerator):
             raise ValueError(f"thought_format must be one of {THOUGHT_FORMATS}, got {thought_format!r}")
         if thought_format == "native" and (thought_source != "state" or train_targets != "state"):
             raise ValueError("thought_format: native samples thoughts from the state only: set thought_source and train_targets to 'state'")
+        if thought_prompt_style not in THOUGHT_PROMPT_STYLES:
+            raise ValueError(f"thought_prompt_style must be one of {THOUGHT_PROMPT_STYLES}, got {thought_prompt_style!r}")
+        if thoughts_in_context and thought_format == "native":
+            raise ValueError("thoughts_in_context needs thought_format: prompted")
         if not isinstance(self.llm, TinkerLLM):
             raise TypeError(f"TinkerActPrmGenerator needs a TinkerLLM, got {type(self.llm).__name__}")
         self.thought_source = thought_source
@@ -112,6 +137,10 @@ class TinkerActPrmGenerator(ActPrmGenerator):
         self.train_targets = train_targets
         self.eval_thought_source = eval_thought_source
         self.thought_format = thought_format
+        self.thought_prompt_style = thought_prompt_style
+        self.thoughts_in_context = thoughts_in_context
+        self._committed: list[str] = []  # This trajectory's chosen thoughts so far (for thoughts_in_context)
+        self._system_prompt = ""  # Set by ActPrmGenerator for each trajectory
         self._thinking_tokens: list[list[int]] = []  # The last sampled thoughts' thinking tokens ("native")
         self._batch_id = 0
         self._split = "train"
@@ -127,6 +156,12 @@ class TinkerActPrmGenerator(ActPrmGenerator):
 
     def _end_rollout(self, state: dict[str, Any]) -> None:
         """Nothing to restore."""
+
+    def get_state(self, state_messages: list[dict[str, str]]) -> list[dict[str, str]]:
+        """
+        Return the state the policy sees: with `thoughts_in_context`, past turns carry their chosen thoughts.
+        """
+        return get_state_with_thoughts(state_messages, self._committed) if self.thoughts_in_context else state_messages
 
     def get_thought_source(self, batch_id: int) -> str:
         """
@@ -171,12 +206,17 @@ class TinkerActPrmGenerator(ActPrmGenerator):
         """
         if self.thought_format == "native":
             return self._sample_thinking(state_messages, group_size, max_tokens, temperature)
+        self._committed = list(committed)
         source = self.get_thought_source(self._batch_id)
         if source == "action_first":
-            messages = build_thought_prompt_messages(state_messages, target_action, committed, use_fewshot=self.use_fewshot)
+            messages = build_thought_prompt_messages(state_messages, target_action, committed, use_fewshot=self.use_fewshot,
+                                                     style=self.thought_prompt_style)
             prompt = self.llm.render_prompt(messages[:-1], prefill=messages[-1]["content"])
         else:
-            prompt = self.llm.render_prompt(state_messages, prefill=f"{THOUGHT_BOS}\n")
+            # The policy's own context: the task's system prompt and the state (as scored and trained)
+            state = [{"role": "system", "content": self._system_prompt}] + [m for m in self.get_state(state_messages)
+                                                                            if m["role"] != "system"]
+            prompt = self.llm.render_prompt(state, prefill=f"{THOUGHT_BOS}\n")
         samples = self.llm.sample_tokens(prompt, num_samples=group_size, max_tokens=max_tokens,
                                          temperature=temperature, stop=[THOUGHT_EOS])
         thoughts, thought_lens = [], []
@@ -228,7 +268,7 @@ class TinkerActPrmGenerator(ActPrmGenerator):
         if self.thought_format == "native":
             return self._score_thinking(system_prompt, state_messages, thoughts, target_action)
         turns = [[get_thought_text(z), target_action] for z in thoughts]
-        gen_logprobs, reward_logprobs, tokens, state_len, n_actions = self._score(system_prompt, state_messages, turns)
+        gen_logprobs, reward_logprobs, tokens, state_len, n_actions = self._score(system_prompt, self.get_state(state_messages), turns)
         likelihoods = [float(np.exp(np.mean(lps[-n:]))) for lps, n in zip(reward_logprobs, n_actions)]
         return likelihoods, gen_logprobs, tokens, state_len
 
