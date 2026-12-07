@@ -188,7 +188,7 @@ def get_context_text(text: str, hide_thoughts: bool) -> str:
     """
     if not hide_thoughts:
         return text
-    return re.sub(r"<thought>.*?</thought>\s*", "", text, flags=re.S).strip()
+    return re.sub(r"<thought>.*?</thought>\s*", "", text, flags=re.DOTALL).strip()
 
 
 def get_pass_at_k(n: int, c: int, k: int) -> float:
