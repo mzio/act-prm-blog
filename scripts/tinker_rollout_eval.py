@@ -6,7 +6,8 @@ The policy plays each held-out underwriting question end to end: it writes an as
 policy calls `respond_user`, a Claude judge grades the answer. Each turn's context is rendered the
 way the Tinker Act-PRM runs render training states:
 1. The traces' system prompt (the gym's differs only in the turn count it states)
-2. The chat so far through `compact_observations`: tool results capped at `obs_max_chars`, and with
+2. The chat so far (with `--hide_thoughts`, past turns keep only their tool call, as in the
+   training states) through `compact_observations`: tool results capped at `obs_max_chars`, and with
    `--hide_observations`, every tool result but the latest replaced by "..." (the first user
    message, the question, always stays)
 3. An open assistant text turn (`render_prompt(prefill="")`), as in the training datums
@@ -31,6 +32,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import sys
 import threading
 from collections import defaultdict
@@ -68,6 +70,8 @@ def get_args() -> argparse.Namespace:
                         help="rollout: the 41 questions no training stage saw; eval: the 40 held-out eval questions")
     parser.add_argument("--rollouts", type=int, default=3, help="Rollouts per question")
     parser.add_argument("--hide_observations", action="store_true", help="Show only the latest tool result (match training)")
+    parser.add_argument("--hide_thoughts", action="store_true",
+                        help="Drop each past turn's <thought> from the context (as the Act-PRM training states do)")
     parser.add_argument("--obs_max_chars", type=int, default=4000, help="Cap on each tool result, as in training")
     parser.add_argument("--format_hint", action="store_true",
                         help="Append the tools and the <tool_call> format to the system prompt (for untrained models)")
@@ -151,7 +155,7 @@ def run_rollout(get_env: Any, llm: TinkerLLM, system_prompt: str, sample_id: int
         state, reward, done, truncated = result.state, float(result.reward), bool(result.done), bool(result.truncated)
         observations = [{"role": m["role"], "content": str(get_response_content(m))} for m in state.new_messages]
         turns.append({"text": text, "prompt_tokens": len(prompt), "observations": [o["content"][:500] for o in observations]})
-        messages.append({"role": "assistant", "content": text})
+        messages.append({"role": "assistant", "content": get_context_text(text, args.hide_thoughts)})
         messages += [o for o in observations if not o["content"].startswith("# RESULT")]
         if done:
             stop = "truncated" if truncated else "answered"
@@ -176,6 +180,15 @@ def check_judge(env: Any) -> None:
     if not correct:
         raise RuntimeError(f"The judge failed on a reference answer: {str(text)[:300]}")
     print("Judge check passed: it grades a reference answer as correct")
+
+
+def get_context_text(text: str, hide_thoughts: bool) -> str:
+    """
+    Return a past turn as later turns see it: with `hide_thoughts`, only its tool call.
+    """
+    if not hide_thoughts:
+        return text
+    return re.sub(r"<thought>.*?</thought>\s*", "", text, flags=re.S).strip()
 
 
 def get_pass_at_k(n: int, c: int, k: int) -> float:
@@ -273,6 +286,7 @@ def main() -> None:
                 continue
             record["sampler_path"] = sampler_path
             record["hide_observations"] = args.hide_observations
+            record["hide_thoughts"] = args.hide_thoughts
             record["format_hint"] = args.format_hint
             record["judge_model"] = args.judge_model
             with lock, open(out_path, "a") as file:
