@@ -3,9 +3,12 @@ Human ARC-AGI-3 playthroughs as action-only logs, replayed through our environme
 
 The public games dataset (`public_games-dataset/<game>/<guid>.recording.jsonl`) holds one human
 playthrough per file: the opening frame, then one line per action with the frame it produced and
-the levels completed so far. We keep each playthrough's level-1 segment (the actions up to the one
-that completes level 1), and replay it through `ArcAgi3Env` with the v10 framing (the best setup of
-show-dont-tell-arc's prompt search, notebook 3.3):
+the levels completed so far. We cut each playthrough into level segments (level L's segment holds
+the actions from the level's first frame to the action that completes it), and replay them in order
+through one `ArcAgi3Env` session with the v10 framing (the best setup of show-dont-tell-arc's prompt
+search, notebook 3.3). As in a v10 rollout, each level is its own episode: its context starts at the
+level's first frame, with a fresh task prompt.
+v10 settings:
 - `frame_image: only`: each observation attaches the current frame as a 512x512 image (8 px per
   cell) and no text grid; the text keeps the status line, a summary of the cells that changed, and
   the available actions
@@ -17,15 +20,17 @@ show-dont-tell-arc's prompt search, notebook 3.3):
 - reasoning `effort: 0.3`
 
 Replaying (rather than rendering the recorded frames ourselves) gives exactly the observations a
-policy sees in a rollout. We check that every replayed frame equals the recorded one, and that the
-level completes on the same action as the human's.
+policy sees in a rollout. We check that every replayed frame (each level's first frame included)
+equals the recorded one, and that the level completes on the same action as the human's. A
+playthrough's replay stops at its first level that fails these checks.
 
 A segment is kept when, under the rollout rules, it is a successful single try: at most
 `2 x baseline` actions and at most 2 RESETs.
 
 What the replay check found (2026-12-11): 22 games replay; we drop
 - ft09: its recordings use keyboard actions, and our version of the game offers only ACTION6
-- segments where the human hit an in-game GAME_OVER and played on (that ends a try in our env)
+- segments where the human hit an in-game GAME_OVER and played on (that ends a try in our env), and
+  the playthrough's later levels
 In s5i5, frames differ from the recording in up to 6 action-counter cells of the bottom row, and the
 level completes on the human's action: we accept frames within `MAX_CELLS_DIFFERING` cells.
 Some recordings (all of cn04's) start with an action instead of the opening RESET: their first
@@ -75,7 +80,7 @@ MAX_CELLS_DIFFERING = 8  # A replayed frame matches the recording within this ma
 @dataclass
 class HumanTrace:
     """
-    One human's level-1 segment, replayed through the environment.
+    One human's level segment, replayed through the environment.
 
     Attributes:
         game (str): The game name (e.g., "lp85").
@@ -89,6 +94,7 @@ class HumanTrace:
         tools (list[dict[str, Any]]): The environment's tool descriptions (`game_action`).
         frames_matched (int): Replayed frames equal to the recorded ones.
         num_resets (int): RESETs in the segment.
+        level (int): The level (0-indexed).
     """
 
     game: str
@@ -101,6 +107,7 @@ class HumanTrace:
     frames_matched: int = 0
     num_resets: int = 0
     checks: dict[str, Any] = field(default_factory=dict)
+    level: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -140,18 +147,28 @@ def load_recording(path: str) -> list[dict[str, Any]]:
     return [step for step in steps if "action_input" in step and step.get("frame")]
 
 
+def get_level_segments(steps: list[dict[str, Any]]) -> list[tuple[list[int] | None, list[dict[str, Any]]]]:
+    """
+    Return each level the human completed, in order, as (the recorded first frame of the level, or
+    None if the recording has none; the steps up to the one that completes the level).
+    """
+    has_opening = get_action_name(steps[0]["action_input"]) == "RESET"  # No opening RESET: no opening frame
+    first_frame = steps[0]["frame"][-1] if has_opening else None
+    segments, segment = [], []
+    for step in steps[1 if has_opening else 0:]:
+        segment.append(step)
+        if step["levels_completed"] > len(segments):
+            segments.append((first_frame, segment))
+            first_frame, segment = step["frame"][-1], []
+    return segments
+
+
 def get_level1_segment(steps: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
     """
-    Return the steps after the opening frame up to the one that completes level 1, or None if the
-    human never completed it.
+    Return the steps up to the one that completes level 1, or None if the human never completed it.
     """
-    segment = []
-    start = 1 if get_action_name(steps[0]["action_input"]) == "RESET" else 0  # No opening RESET: no opening frame
-    for step in steps[start:]:
-        segment.append(step)
-        if step["levels_completed"] >= 1:
-            return segment
-    return None
+    segments = get_level_segments(steps)
+    return segments[0][1] if segments else None
 
 
 def make_env(game: str, **overrides: Any) -> ArcAgi3Env:
@@ -172,27 +189,37 @@ def get_observation(state: Any) -> dict[str, Any]:
     return {"role": role, "text": text, "image": images[-1] if images else None}
 
 
-def replay_segment(game: str, guid: str, steps: list[dict[str, Any]], segment: list[dict[str, Any]]) -> HumanTrace:
+def make_replay_env(game: str) -> ArcAgi3Env:
     """
-    Replay a level-1 segment through a fresh environment, checking each frame against the recording.
+    Return an environment for replaying a human: a large budget, with no RESET cap, so the replay
+    follows the human; we filter by the rollout rules afterwards. The prompt does not show the
+    budget (`announce_budget: false`), so the observations equal a rollout's.
+    """
+    return make_env(game, level_budget_multiplier=1000.0, max_level_actions_multiplier=None, max_resets_per_try=None)
+
+
+def replay_segment(game: str, guid: str, first_frame: list[int] | None, segment: list[dict[str, Any]],
+                   level: int = 0, env: ArcAgi3Env | None = None) -> HumanTrace:
+    """
+    Replay one level's segment, checking each frame against the recording.
 
     Args:
         game (str): The game name.
         guid (str): The recording's id.
-        steps (list[dict[str, Any]]): The recording (its first step holds the opening frame).
-        segment (list[dict[str, Any]]): The level-1 actions (`get_level1_segment`).
+        first_frame (list[int] | None): The recorded first frame of the level (None: not recorded).
+        segment (list[dict[str, Any]]): The level's actions (`get_level_segments`).
+        level (int): The level (0-indexed).
+        env (ArcAgi3Env | None): The playthrough's environment, with levels 0 to level - 1 replayed
+            (None: a fresh one, for level 0).
 
     Returns:
         HumanTrace: The replayed trace; `checks` holds what matched.
     """
-    # A large budget, with no RESET cap: the replay must follow the human; we filter by the rollout
-    # rules afterwards. The prompt does not show the budget (`announce_budget: false`)
-    env = make_env(game, level_budget_multiplier=1000.0, max_level_actions_multiplier=None, max_resets_per_try=None)
-    state = env.reset(sample_id=0, generation_id=0)
-    baseline = int(env._game_infos[state.game_id].baseline_actions[0])
+    env = env or make_replay_env(game)
+    state = env.reset(sample_id=level, generation_id=0)
+    baseline = int(env._game_infos[state.game_id].baseline_actions[level])
     observations = [get_observation(state)]
-    has_opening = get_action_name(steps[0]["action_input"]) == "RESET"
-    opening_matches = bool(np.array_equal(np.array(state.last_grid), np.array(steps[0]["frame"][-1]))) if has_opening else None
+    opening_matches = bool(np.array_equal(np.array(state.last_grid), np.array(first_frame))) if first_frame is not None else None
     actions, matched, errors, done_at, max_diff = [], 0, [], None, 0
     for index, step in enumerate(segment):
         args = get_action_args(step["action_input"])
@@ -214,7 +241,7 @@ def replay_segment(game: str, guid: str, steps: list[dict[str, Any]], segment: l
         "max_cells_differing": max_diff,
         "frames_matched": matched,
         "frames_checked": len(segment) - 1,  # The completing action ends the episode, with no new frame
-        "completed_on_human_action": done_at == len(segment) - 1 and observations[-1]["text"].startswith("# LEVEL 1 COMPLETE"),
+        "completed_on_human_action": done_at == len(segment) - 1 and observations[-1]["text"].startswith(f"# LEVEL {level + 1} COMPLETE"),
         "rejected_actions": errors,
         "level_complete_text": observations[-1]["text"][:120],
     }
@@ -222,13 +249,26 @@ def replay_segment(game: str, guid: str, steps: list[dict[str, Any]], segment: l
         game=game, guid=guid, baseline=baseline, actions=actions, observations=observations,
         system_prompt=state.system_prompt if hasattr(state, "system_prompt") else "",
         tools=list(getattr(state, "tools", None) or []), frames_matched=matched,
-        num_resets=sum(a["action"] == "RESET" for a in actions), checks=checks,
+        num_resets=sum(a["action"] == "RESET" for a in actions), checks=checks, level=level,
     )
+
+
+def replay_playthrough(game: str, guid: str, steps: list[dict[str, Any]], max_levels: int | None = None) -> list[HumanTrace]:
+    """
+    Replay a playthrough's levels in order through one environment session, up to (and including)
+    the first level that fails the checks: later levels would start from a different game state.
+    """
+    env, traces = make_replay_env(game), []
+    for level, (first_frame, segment) in enumerate(get_level_segments(steps)[:max_levels]):
+        traces.append(replay_segment(game, guid, first_frame, segment, level=level, env=env))
+        if not is_valid(traces[-1]):
+            break
+    return traces
 
 
 def is_valid(trace: HumanTrace) -> bool:
     """
-    Return whether a replayed trace matched the recording and completed level 1 on the human's
+    Return whether a replayed trace matched the recording and completed its level on the human's
     last action.
     """
     c = trace.checks
@@ -244,18 +284,16 @@ def fits_single_try(trace: HumanTrace, budget_multiplier: float = V10_ENV["level
     return len(trace.actions) <= int(np.ceil(budget_multiplier * trace.baseline)) and trace.num_resets <= max_resets
 
 
-def build_traces(games: list[str], dataset_dir: str = DATASET_DIR) -> list[HumanTrace]:
+def build_traces(games: list[str], dataset_dir: str = DATASET_DIR, max_levels: int | None = None) -> list[HumanTrace]:
     """
-    Replay every recording's level-1 segment of each game.
+    Replay every recording's level segments of each game (`max_levels=1`: level 1 only).
     """
     traces = []
     for game in [g for g in games if g != "ft09"]:  # ft09's recordings use actions our version lacks
         for path in sorted(glob.glob(os.path.join(dataset_dir, game, "*.recording.jsonl"))):
             steps = load_recording(path)
-            segment = get_level1_segment(steps) if steps else None
-            if segment:
-                guid = os.path.basename(path).split(".")[0]
-                traces.append(replay_segment(game, guid, steps, segment))
+            if steps:
+                traces.extend(replay_playthrough(game, os.path.basename(path).split(".")[0], steps, max_levels))
     return traces
 
 
@@ -324,33 +362,31 @@ def get_state_messages(trace: HumanTrace, t: int, thoughts: list[str] | None = N
 # ------
 # Splits
 # ------
-def get_splits(traces: list[HumanTrace], seed: int = 0, max_train_actions: int | None = 60) -> dict[str, list[HumanTrace]]:
+def get_splits(traces: list[HumanTrace], seed: int = 0, max_train_actions: int | None = 100,
+               eval_levels: int = 3) -> dict[str, list[HumanTrace]]:
     """
-    Split the usable traces (replayed exactly, a successful single try) by game.
+    Split the usable level segments (replayed exactly, a successful single try) by game: every level
+    of a game lands in the same split.
 
-    - `train`: traces of the train games (every public game but the 8 test games and ft09), less one
-      held out per game; traces longer than `max_train_actions` are left out (E-step cost grows with
-      length)
-    - `eval_seen`: the held-out trace of each train game (an unseen playthrough of a seen game)
-    - `eval_unseen`: one trace per test game (a game no training trace comes from)
-    We hold out the trace closest to the game's median length, so eval traces are typical ones.
+    - `train`: the segments of the train games (every public game but the 8 test games and ft09);
+      segments longer than `max_train_actions` are left out (E-step cost grows with length)
+    - `test`: the segments of the 8 test games
+    - `eval`: a fixed subset of `test` for the periodic teacher-forced eval: for each test game and
+      each of its first `eval_levels` levels, the segment closest to the level's median length
 
     Returns:
-        dict[str, list[HumanTrace]]: The traces of each split.
+        dict[str, list[HumanTrace]]: The segments of each split.
     """
     rng = np.random.default_rng(seed)
     usable = [t for t in traces if is_valid(t) and fits_single_try(t)]
-    splits: dict[str, list[HumanTrace]] = {"train": [], "eval_seen": [], "eval_unseen": []}
-    for game in sorted({t.game for t in usable}):
-        mine = [t for t in usable if t.game == game]
-        median = float(np.median([len(t.actions) for t in mine]))
-        held = min(mine, key=lambda t: (abs(len(t.actions) - median), t.guid))
-        if game in TEST_GAMES:
-            splits["eval_unseen"].append(held)
-            continue
-        splits["eval_seen"].append(held)
-        rest = [t for t in mine if t is not held and (max_train_actions is None or len(t.actions) <= max_train_actions)]
-        splits["train"].extend(rest)
-    order = rng.permutation(len(splits["train"]))
-    splits["train"] = [splits["train"][i] for i in order]
-    return splits
+    train = [t for t in usable if t.game not in TEST_GAMES and (max_train_actions is None or len(t.actions) <= max_train_actions)]
+    test = [t for t in usable if t.game in TEST_GAMES]
+    eval_traces = []
+    for game in sorted({t.game for t in test}):
+        for level in range(eval_levels):
+            mine = [t for t in test if t.game == game and t.level == level]
+            if mine:
+                median = float(np.median([len(t.actions) for t in mine]))
+                eval_traces.append(min(mine, key=lambda t: (abs(len(t.actions) - median), t.guid)))
+    order = rng.permutation(len(train))
+    return {"train": [train[i] for i in order], "test": test, "eval": eval_traces}

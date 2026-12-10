@@ -1,16 +1,20 @@
 """
-Train Inkling-2-Mini (Tinker, free tier) on human ARC-AGI-3 level-1 traces: Act-PRM (G) or actions-only SFT (F)
+Train Inkling-2-Mini (Tinker, free tier) on human ARC-AGI-3 level traces: Act-PRM (G) or behavioral cloning (F)
 
 - G: Act-PRM with reflect thoughts kept in context, trained jointly (`train_targets: both`): per
   human action, 4 thoughts from the action-first prompt, EM weights from p(action | state, thought),
   datums A (thought + action | state) and B (thought | action-first prompt)
-- F: next-action SFT, (action | state) with advantage 1
+- F: behavioral cloning (next-action SFT), (action | state) with advantage 1
+The data: every level the humans completed, of the train games; each level is its own episode
+(context from the level's first frame). The 8 test games (all their levels) are held out.
 Both use the v10 context (current + previous frame images, no text grid, effort 0.3), native tool
 calls, and importance-sampling loss (ratio 1 at the start: the old logprobs come from the same weights).
 
-Every `--eval_every` steps (and at step 0), we teacher-force the held-out human traces and score the
-action tokens with no thought and after the checkpoint's own thought (`act_prm_arc.eval_trace`).
-Every `--rollout_every` steps, a background thread plays one try at level 1 of `--rollout_games`.
+Every `--eval_every` steps (and at step 0), we teacher-force held-out human segments of the test
+games (levels 1-3, the median-length segment of each) and score the action tokens with no thought
+and after the checkpoint's own thought (`act_prm_arc.eval_trace`). Every `--rollout_every` steps, a
+background thread plays `--rollout_games` (default: the test games), one try per level, levels in
+order until one fails.
 
 Outputs in `--log_dir/<name>/`: metrics.jsonl (per step), eval.jsonl, rollouts.jsonl,
 generations.jsonl (G's thoughts and weights), checkpoints.jsonl (sampler paths).
@@ -36,7 +40,7 @@ from dotenv import load_dotenv
 from act_prm.arc.act_prm_arc import e_step_trace, eval_trace, sft_trace, summarize_eval
 from act_prm.arc.human_traces import TEST_GAMES, get_splits, load_traces
 from act_prm.arc.policy import ArcPolicy
-from act_prm.arc.rollout import play_level1
+from act_prm.arc.rollout import play_game
 from act_prm.trainer.trainers.tinker import get_client
 
 logger = logging.getLogger("arc_act_prm")
@@ -46,7 +50,8 @@ def get_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[1])
     parser.add_argument("--mode", choices=["G", "F"], required=True)
     parser.add_argument("--name", required=True)
-    parser.add_argument("--traces", default="data/arc_human_traces/level1.jsonl")
+    parser.add_argument("--traces", default="data/arc_human_traces/levels.jsonl")
+    parser.add_argument("--max_train_actions", type=int, default=100, help="Longest train segment (actions)")
     parser.add_argument("--model", default="thinkingmachines/Inkling-2-Mini:peft:65536:free")
     parser.add_argument("--lora_rank", type=int, default=32)
     parser.add_argument("--learning_rate", type=float, default=1e-4)
@@ -57,7 +62,8 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--eval_every", type=int, default=10)
     parser.add_argument("--eval_max_steps", type=int, default=30, help="Most actions scored per eval trace")
     parser.add_argument("--rollout_every", type=int, default=25)
-    parser.add_argument("--rollout_games", nargs="*", default=None, help="Default: the 8 test games and 8 train games")
+    parser.add_argument("--rollout_games", nargs="*", default=None, help="Default: the 8 test games")
+    parser.add_argument("--rollout_max_levels", type=int, default=None)
     parser.add_argument("--save_every", type=int, default=10)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=0)
@@ -72,19 +78,19 @@ def append_jsonl(path: str, record: dict[str, Any]) -> None:
 
 def run_eval(policy: ArcPolicy, splits: dict[str, list], step: int, args: argparse.Namespace, out_dir: str) -> dict[str, float]:
     """
-    Teacher-force the held-out traces with the current weights; log per-split means.
+    Teacher-force the held-out test-game segments with the current weights; log the means, overall
+    and per level.
     """
     start = time.time()
-    traces = [(name, t) for name in ("eval_seen", "eval_unseen") for t in splits[name]]
+    traces = splits["eval"]
     with ThreadPoolExecutor(8) as pool:
-        results = list(pool.map(lambda nt: eval_trace(policy, nt[1], max_steps=args.eval_max_steps,
-                                                      thoughts_in_context=args.mode == "G"), traces))
-    metrics: dict[str, float] = {}
-    for name in ("eval_seen", "eval_unseen"):
-        rows = [r for (n, _), rs in zip(traces, results) for r in rs if n == name]
-        metrics.update({f"{name}/{k}": v for k, v in summarize_eval(rows).items()})
-    for (name, trace), rows in zip(traces, results):
-        append_jsonl(os.path.join(out_dir, "eval_rows.jsonl"), {"step": step, "split": name, "game": trace.game,
+        results = list(pool.map(lambda t: eval_trace(policy, t, max_steps=args.eval_max_steps), traces))
+    metrics: dict[str, float] = {f"test/{k}": v for k, v in summarize_eval([r for rs in results for r in rs]).items()}
+    for level in sorted({t.level for t in traces}):
+        rows = [r for t, rs in zip(traces, results) if t.level == level for r in rs]
+        metrics.update({f"test_L{level + 1}/{k}": v for k, v in summarize_eval(rows).items()})
+    for trace, rows in zip(traces, results):
+        append_jsonl(os.path.join(out_dir, "eval_rows.jsonl"), {"step": step, "game": trace.game, "level": trace.level,
                                                                 "guid": trace.guid, "rows": rows})
     metrics["eval/seconds"] = round(time.time() - start, 1)
     append_jsonl(os.path.join(out_dir, "eval.jsonl"), {"step": step, **metrics})
@@ -94,14 +100,14 @@ def run_eval(policy: ArcPolicy, splits: dict[str, list], step: int, args: argpar
 
 def run_rollouts(sampler_path: str, step: int, games: list[str], args: argparse.Namespace, out_dir: str) -> None:
     """
-    Play one try at level 1 of each game with a saved checkpoint (run in a background thread).
+    Play each game with a saved checkpoint, one try per level (run in a background thread).
     """
     policy = ArcPolicy(args.model)
     policy.set_sampling_client(tinker.ServiceClient().create_sampling_client(model_path=sampler_path))
 
     def play(game: str) -> dict[str, Any]:
         try:
-            return play_level1(policy, game)
+            return play_game(policy, game, max_levels=args.rollout_max_levels)
         except Exception as error:  # A failed rollout must not stop training
             return {"game": game, "error": repr(error)[:300]}
 
@@ -109,16 +115,15 @@ def run_rollouts(sampler_path: str, step: int, games: list[str], args: argparse.
         results = list(pool.map(play, games))
     for result in results:
         append_jsonl(os.path.join(out_dir, "rollouts.jsonl"), {"step": step, "sampler_path": sampler_path,
-                                                               "split": "unseen" if result["game"] in TEST_GAMES else "seen", **result})
-    solved = [r.get("solved", False) for r in results]
-    logger.info("Step %d rollouts: %d / %d solved", step, sum(solved), len(solved))
+                                                               "split": "test" if result["game"] in TEST_GAMES else "train", **result})
+    logger.info("Step %d rollouts: levels solved %s", step, {r["game"]: r.get("levels_solved", r.get("error")) for r in results})
 
 
 def main() -> None:
     args = get_args()
     load_dotenv(".env")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
-    for name in ("httpx", "tinker", "arc_agi", "act_prm.arc", "pyqwest"):
+    for name in ("httpx", "tinker", "arc_agi", "act_prm.arc", "pyqwest", "PIL"):
         logging.getLogger(name).setLevel(logging.WARNING)
     random.seed(args.seed)
     out_dir = os.path.join(args.log_dir, args.name)
@@ -126,11 +131,12 @@ def main() -> None:
     with open(os.path.join(out_dir, "args.json"), "w") as file:
         json.dump(vars(args), file, indent=2)
 
-    splits = get_splits(load_traces(args.traces), seed=args.seed)
+    splits = get_splits(load_traces(args.traces), seed=args.seed, max_train_actions=args.max_train_actions)
     train = splits["train"]
-    games = args.rollout_games or (TEST_GAMES + sorted({t.game for t in splits["eval_seen"]})[:8])
-    logger.info("%d train traces (%d actions); eval: %d seen-game, %d unseen-game traces; rollout games %s",
-                len(train), sum(len(t.actions) for t in train), len(splits["eval_seen"]), len(splits["eval_unseen"]), games)
+    games = args.rollout_games or TEST_GAMES
+    logger.info("%d train segments (%d actions, %d games); %d test segments, %d in the eval; rollout games %s",
+                len(train), sum(len(t.actions) for t in train), len({t.game for t in train}), len(splits["test"]),
+                len(splits["eval"]), games)
 
     service_client = tinker.ServiceClient()
     training_client = service_client.create_lora_training_client(base_model=args.model, rank=args.lora_rank)
@@ -174,7 +180,7 @@ def main() -> None:
         policy.set_sampling_client(get_client(training_client.save_weights_and_get_sampling_client()))
 
         steps = [r for recs in records for r in recs]
-        metrics: dict[str, Any] = {"step": step + 1, "traces": [f"{t.game}/{t.guid[:8]}" for t in batch],
+        metrics: dict[str, Any] = {"step": step + 1, "traces": [f"{t.game}/L{t.level + 1}/{t.guid[:8]}" for t in batch],
                                    "actions": len(steps), "datums": len(datums), "loss_sum": float(np.sum(losses)),
                                    "e_seconds": round(e_seconds, 1), "m_seconds": round(time.time() - start, 1)}
         if args.mode == "G":
@@ -186,7 +192,7 @@ def main() -> None:
             for trace, recs in zip(batch, records):
                 for r in recs:
                     append_jsonl(os.path.join(out_dir, "generations.jsonl"), {
-                        "step": step + 1, "game": trace.game, "guid": trace.guid, "t": r.t, "action": r.action,
+                        "step": step + 1, "game": trace.game, "level": trace.level, "guid": trace.guid, "t": r.t, "action": r.action,
                         "thoughts": r.thoughts, "likelihoods": r.likelihoods, "rewards": r.rewards,
                         "weights": r.weights, "best": r.best})
         else:

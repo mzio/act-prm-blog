@@ -1,11 +1,12 @@
 """
-Play ARC-AGI-3 level 1 with a Tinker policy: one try, the v10 env and context
+Play ARC-AGI-3 games with a Tinker policy: one try per level, the v10 env and context
 
-Each turn, the policy sees the v10 context (`ChatContext` with `keep_images: 2`, system prompt and
-the `game_action` tool declared) and samples its turn freely: it may think (effort 0.3), write a
+Each level is its own episode, as in show-dont-tell-arc's v10 rollouts: its context starts at the
+level's first frame (`ChatContext` with `keep_images: 2`, system prompt and the `game_action` tool
+declared). Each turn, the policy samples its turn freely: it may think (effort 0.3), write a
 "<thought>" text, and call `game_action` natively. History keeps each turn's text and tool call,
-not its thinking. The try ends when the level completes, the game ends, or the budget (2x the human
-baseline) runs out.
+not its thinking. A level ends when it completes, the game ends, or its budget (2x the human
+baseline) runs out; the game ends at the first failed level.
 """
 
 import json
@@ -19,17 +20,16 @@ from .llm_types import ActionFromLLM
 from .policy import ArcPolicy
 
 
-def play_level1(policy: ArcPolicy, game: str, max_tokens: int = 2048, temperature: float = 1.0,
-                env_overrides: dict[str, Any] | None = None, max_turns: int | None = None) -> dict[str, Any]:
+def play_level(policy: ArcPolicy, env: ArcAgi3Env, level: int, max_tokens: int = 2048, temperature: float = 1.0,
+               max_turns: int | None = None) -> dict[str, Any]:
     """
-    Play one try at a game's level 1.
+    Play one try at a level, in an environment whose session has solved the levels before it.
 
     Returns:
-        dict[str, Any]: The outcome (`solved`, `actions`, `budget`, `reward`), and each turn's
-        text, action and the environment's reply.
+        dict[str, Any]: The outcome (`solved`, `actions`, `reward`), and each turn's text, action and
+        the environment's reply.
     """
-    env = ArcAgi3Env(train_games=[game], **{**V10_ENV, **(env_overrides or {})})
-    state = env.reset(sample_id=0, generation_id=0)
+    state = env.reset(sample_id=level, generation_id=0)
     context = ChatContext(keep_images=V10_KEEP_IMAGES)
     context.start(state)
     turns, reward, done, start = [], 0.0, False, time.time()
@@ -60,9 +60,37 @@ def play_level1(policy: ArcPolicy, game: str, max_tokens: int = 2048, temperatur
             break
     final = turns[-1]["env"] if turns else ""
     return {
-        "game": game, "solved": final.startswith("# LEVEL 1 COMPLETE"), "reward": reward, "done": done,
+        "level": level, "solved": final.startswith(f"# LEVEL {level + 1} COMPLETE"), "reward": reward, "done": done,
         "num_turns": len(turns), "actions": sum(t["action"] is not None for t in turns),
         "thought_turns": sum(t["text"].lstrip().startswith("<thought>") for t in turns),
         "no_action_turns": sum(t["action"] is None for t in turns),
         "final": final[:200], "seconds": round(time.time() - start, 1), "turns": turns,
     }
+
+
+def play_game(policy: ArcPolicy, game: str, max_levels: int | None = None, max_tokens: int = 2048,
+              temperature: float = 1.0, env_overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+    """
+    Play a game's levels in order, one try each, until a level fails (or `max_levels` are solved).
+
+    Returns:
+        dict[str, Any]: `levels_solved`, the summed reward, and each level's outcome (`play_level`).
+    """
+    env = ArcAgi3Env(train_games=[game], **{**V10_ENV, **(env_overrides or {})})
+    num_levels = len(env._game_infos[env.datasets["train"][0][0]].baseline_actions)
+    levels = []
+    for level in range(min(num_levels, max_levels or num_levels)):
+        levels.append(play_level(policy, env, level, max_tokens=max_tokens, temperature=temperature))
+        if not levels[-1]["solved"]:
+            break
+    return {"game": game, "num_levels": num_levels, "levels_solved": sum(r["solved"] for r in levels),
+            "reward": sum(r["reward"] for r in levels), "levels": levels}
+
+
+def play_level1(policy: ArcPolicy, game: str, max_tokens: int = 2048, temperature: float = 1.0,
+                env_overrides: dict[str, Any] | None = None, max_turns: int | None = None) -> dict[str, Any]:
+    """
+    Play one try at a game's level 1.
+    """
+    env = ArcAgi3Env(train_games=[game], **{**V10_ENV, **(env_overrides or {})})
+    return {"game": game, **play_level(policy, env, 0, max_tokens=max_tokens, temperature=temperature, max_turns=max_turns)}
