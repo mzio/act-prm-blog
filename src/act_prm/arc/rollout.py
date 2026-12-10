@@ -13,7 +13,7 @@ import time
 from typing import Any
 
 from .chat_context import ChatContext
-from .env.arc_agi3 import ArcAgi3Env
+from .arc_env.arc_agi3 import ArcAgi3Env
 from .human_traces import V10_ENV, V10_KEEP_IMAGES
 from .llm_types import ActionFromLLM
 from .policy import ArcPolicy

@@ -71,7 +71,7 @@ class ChatContext:
         self.keep_images = max(0, int(keep_images))
         self.keep_text_grids = None if keep_text_grids is None else max(0, int(keep_text_grids))
         if grid_remover is None:
-            from .env.arc_agi3.render import omit_frame_grids
+            from .arc_env.arc_agi3.render import omit_frame_grids
 
             grid_remover = omit_frame_grids
         self.grid_remover = grid_remover

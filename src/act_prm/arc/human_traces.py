@@ -41,7 +41,7 @@ from typing import Any
 
 import numpy as np
 
-from .env.arc_agi3 import ArcAgi3Env
+from .arc_env.arc_agi3 import ArcAgi3Env
 from .llm_types import ActionFromLLM
 
 # The v10 env settings (show-dont-tell-arc notebook 3.3), with no narration: the human logs hold
