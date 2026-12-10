@@ -6,3 +6,4 @@ max_context_length: 65536
 effort: null                # Act-PRM prompts prefill the assistant turn, so the model writes text, not thinking
 request_timeout: 1800
 lora_rank: 32
+tool_format: "text"        # "native": declare the env's tools and render actions as Inkling's tool calls

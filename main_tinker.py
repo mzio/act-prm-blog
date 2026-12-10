@@ -38,7 +38,7 @@ from rich import print as rich_print
 from tinker_cookbook.utils import ml_log
 
 from act_prm.environments import load_env
-from act_prm.llm_handlers.tinker import TinkerLLM
+from act_prm.llm_handlers.tinker import TinkerLLM, load_env_tools
 from act_prm.replay_buffer import get_replay_buffer
 from act_prm.trainer import get_trainer
 from act_prm.utils import get_args, print_config, seed_everything
@@ -114,9 +114,14 @@ def main() -> None:
     # Tinker: a LoRA to train, and samplers for its weights and for the frozen base model
     service_client = tinker.ServiceClient(base_url=cfg.get("base_url"))
     training_client = get_training_client(service_client, model_cfg, cfg)
+    tools_from = env_cfg.pop("tools_from", None)
+    if eval_env_cfg is not env_cfg:
+        eval_env_cfg.pop("tools_from", None)
+    tool_format = model_cfg.get("tool_format", "text")
     llm = TinkerLLM(model=model_cfg.model_name, renderer_name=model_cfg.get("renderer_name"), effort=model_cfg.get("effort"),
                     max_context_length=model_cfg.get("max_context_length"),
-                    request_timeout=float(model_cfg.get("request_timeout", 1800)))
+                    request_timeout=float(model_cfg.get("request_timeout", 1800)), tool_format=tool_format,
+                    tools=load_env_tools(tools_from) if tool_format == "native" and tools_from else None)
     sampling_client = training_client.save_weights_and_get_sampling_client()
     llm.set_sampling_client(sampling_client.result() if hasattr(sampling_client, "result") and not hasattr(sampling_client, "sample") else sampling_client)
     if generator_cfg.get("score_with_base", False):

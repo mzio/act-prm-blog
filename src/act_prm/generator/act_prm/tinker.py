@@ -132,6 +132,8 @@ class TinkerActPrmGenerator(ActPrmGenerator):
             raise ValueError("thoughts_in_context needs thought_format: prompted")
         if not isinstance(self.llm, TinkerLLM):
             raise TypeError(f"TinkerActPrmGenerator needs a TinkerLLM, got {type(self.llm).__name__}")
+        if thought_format == "native" and self.llm.tool_format == "native":
+            raise ValueError("thought_format: native scores the action as text: use tool_format: text")
         self.thought_source = thought_source
         self.action_first_batches = int(action_first_batches)
         self.train_targets = train_targets

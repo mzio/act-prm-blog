@@ -328,6 +328,8 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--action_first_batches", type=int, help="With --thought_source scheduled: batches that sample thoughts action-first")
     parser.add_argument("--thought_format", type=str, choices=["prompted", "native"],
                         help="The thought: a prompted <thought> narrative, or the model's own thinking (native; needs --thought_source state)")
+    parser.add_argument("--tool_format", type=str, choices=["text", "native"],
+                        help="Tool calls as <tool_call> text with no declared tools, or Inkling's native tool calls with the env's tools declared")
     parser.add_argument("--thought_prompt_style", type=str, choices=["default", "reflect"],
                         help="Action-first prompt: default, or reflect (concisely note what the latest tool result showed, then why)")
     parser.add_argument("--thoughts_in_context", action=argparse.BooleanOptionalAction, default=None,

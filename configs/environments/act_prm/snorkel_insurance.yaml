@@ -55,4 +55,5 @@ last_obs_to_show: 1
 # fairest head-to-head between real expert thoughts and Act-PRM inferred thoughts.
 
 num_tries: 1
+tools_from: "snorkel_insurance"  # The tools to declare with tool_format: native (the traces env has none)
 seed: 0

@@ -73,6 +73,8 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--hide_thoughts", action="store_true",
                         help="Drop each past turn's <thought> from the context (as the Act-PRM training states do)")
     parser.add_argument("--obs_max_chars", type=int, default=4000, help="Cap on each tool result, as in training")
+    parser.add_argument("--tool_format", choices=["text", "native"], default=None,
+                        help="Tool calls as <tool_call> text, or native tool calls with the tools declared (default: the model config's)")
     parser.add_argument("--format_hint", action="store_true",
                         help="Append the tools and the <tool_call> format to the system prompt (for untrained models)")
     parser.add_argument("--judge_model", default="claude-sonnet-5-5",
@@ -113,6 +115,8 @@ def get_stop_tokens(llm: TinkerLLM) -> list[int]:
     Return the token ids that end a turn: the renderer's, the end of a message, and the start of a
     new one (a model may open a native tool-call message instead of closing its text).
     """
+    if llm.tool_format == "native":  # A turn spans a text message and a tool-call message
+        return llm.renderer.get_stop_sequences()
     return [*llm.renderer.get_stop_sequences(), llm.end_message, llm.assistant_header[0]]
 
 
@@ -121,8 +125,10 @@ def get_turn_text(llm: TinkerLLM, tokens: list[int]) -> str:
     Return a sampled turn's text: without the turn's end tokens, and cut after the first tool call
     (the training targets hold one tool call per turn).
     """
-    tokens = [t for t in tokens if t not in get_stop_tokens(llm)]
-    text = llm.decode(tokens)
+    if llm.tool_format == "native":
+        text = llm.parse_turn(tokens)
+    else:
+        text = llm.decode([t for t in tokens if t not in get_stop_tokens(llm)])
     if TOOL_CALL_EOS in text:
         text = text.split(TOOL_CALL_EOS)[0] + TOOL_CALL_EOS
     return text.strip()
@@ -255,8 +261,10 @@ def main() -> None:
     # The policy
     model_cfg = OmegaConf.load(f"configs/model/{args.model_config}.yaml")
     sampler_path = get_sampler_path(args)
+    tool_format = args.tool_format or model_cfg.get("tool_format", "text")
     llm = TinkerLLM(model=model_cfg.model_name, renderer_name=model_cfg.get("renderer_name"), effort=model_cfg.get("effort"),
-                    max_context_length=model_cfg.get("max_context_length"), request_timeout=float(model_cfg.get("request_timeout", 1800)))
+                    max_context_length=model_cfg.get("max_context_length"), request_timeout=float(model_cfg.get("request_timeout", 1800)),
+                    tool_format=tool_format, tools=env.tool_descriptions if tool_format == "native" else None)
     service_client = tinker.ServiceClient()
     if sampler_path == "base":
         llm.set_sampling_client(service_client.create_sampling_client(base_model=model_cfg.model_name))
@@ -265,7 +273,7 @@ def main() -> None:
     for name in ("pyqwest", "tinker", "httpx", "act_prm"):
         logging.getLogger(name).setLevel(logging.WARNING)
     print(f"[{args.label}] {sampler_path}: {len(env.datasets['eval'])} questions x {args.rollouts} rollouts, "
-          f"hide_observations={args.hide_observations}")
+          f"hide_observations={args.hide_observations}, tool_format={tool_format}")
 
     # Rollouts not already in the output file
     records = []
