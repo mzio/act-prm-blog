@@ -22,6 +22,17 @@ def get_env(name: str, is_async: bool = True, **kwargs: Any) -> Environment:
 
         return ActPrmTracesEnv(**kwargs)
 
+    if name == "arc_agi3":
+        # ARC-AGI-3 games (show-dont-tell-arc's environment): one episode per level, with frames
+        # as images or text grids, and a `game_action` tool
+        if is_async:
+            from .arc_agi3 import AsyncArcAgi3Env
+
+            return AsyncArcAgi3Env(**kwargs)
+        from .arc_agi3 import ArcAgi3Env
+
+        return ArcAgi3Env(**kwargs)
+
     if name == "tau2bench":
         if is_async:
             from .tau2bench import AsyncTau2BenchEnv

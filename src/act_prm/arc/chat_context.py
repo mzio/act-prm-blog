@@ -16,7 +16,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .policy_text import with_policy_only_text
-from .llm_types import ActionFromLLM
+from ..llm_handlers.types import ActionFromLLM
 
 # Keep this in history in place of a reply cut off at the token limit (see `ChatContext.add_reply`)
 TRUNCATED_REPLY = "[My reply hit the token limit before I chose an action. I should think more briefly.]"
@@ -71,7 +71,7 @@ class ChatContext:
         self.keep_images = max(0, int(keep_images))
         self.keep_text_grids = None if keep_text_grids is None else max(0, int(keep_text_grids))
         if grid_remover is None:
-            from .arc_env.arc_agi3.render import omit_frame_grids
+            from ..environments.arc_agi3.render import omit_frame_grids
 
             grid_remover = omit_frame_grids
         self.grid_remover = grid_remover

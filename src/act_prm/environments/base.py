@@ -17,6 +17,16 @@ logger = logging.getLogger(__name__)
 DEFAULT_TRUNCATION_TEMPLATE = "Sorry, task not solved in max turns = {max_turns} allowed. Please try again."
 
 
+class SkipSample(Exception):
+    """
+    Signal that `reset` cannot play a sample right now.
+
+    Environments whose samples depend on each other raise this. For example, arc_agi3 raises it for
+    level k+1 until the agent solves level k. A rollout loop should count the sample as skipped, not
+    crashed.
+    """
+
+
 class Environment(ABC):
     """
     Parent class for environment

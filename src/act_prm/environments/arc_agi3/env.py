@@ -30,7 +30,7 @@ from typing import Annotated, Any
 import numpy as np
 from pydantic import ConfigDict, Field, SkipValidation
 
-from ...llm_types import ActionFromLLM
+from ...llm_handlers.types import ActionFromLLM
 from ..base import Environment, SkipSample
 from ..types import EnvironmentState, EnvironmentStepResult
 from .prompts import (
@@ -346,6 +346,8 @@ class ArcAgi3Env(Environment):
         _negative_rewards = kwargs.pop("negative_rewards", False)
         # Limit tries by the level's total action cap, not by a count, unless the config sets one
         kwargs.setdefault("num_tries", None)
+        # The number of levels a playthrough chains from its start sample (None: all of them)
+        self.samples_per_playthrough = kwargs.pop("samples_per_playthrough", None) or None
         super().__init__(max_turns=max_turns, split=split, **kwargs)
         self.negative_rewards = _negative_rewards  # Unused: the RHAE level score is the reward
 

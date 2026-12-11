@@ -30,6 +30,11 @@ class EnvironmentState(BaseModel):
     try_step: int = 0
     metadata: dict[str, Any] | None = None
     user_id: str = "user"  # helpful for personalization / filtering
+    split: str | None = None
+    # For envs that chain episodes (arc_agi3: a game's levels), the episode to play next, set on an
+    # episode's final state. None ends the playthrough
+    next_sample_id: int | None = None
+    next_try_step: int = 0
     
     # Number of past observations to show
     first_obs_to_show: int | None = None

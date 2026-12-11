@@ -46,8 +46,8 @@ from typing import Any
 
 import numpy as np
 
-from .arc_env.arc_agi3 import ArcAgi3Env
-from .llm_types import ActionFromLLM
+from ..environments.arc_agi3 import ArcAgi3Env
+from ..llm_handlers.types import ActionFromLLM
 
 # The v10 env settings (show-dont-tell-arc notebook 3.3), with no narration: the human logs hold
 # actions only, and Act-PRM supplies the thoughts
