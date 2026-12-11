@@ -31,8 +31,10 @@ What the replay check found (2026-12-11): 22 games replay; we drop
 - ft09: its recordings use keyboard actions, and our version of the game offers only ACTION6
 - segments where the human hit an in-game GAME_OVER and played on (that ends a try in our env), and
   the playthrough's later levels
-In s5i5, frames differ from the recording in up to 6 action-counter cells of the bottom row, and the
-level completes on the human's action: we accept frames within `MAX_CELLS_DIFFERING` cells.
+In s5i5, up to 6 cells per frame differ from the recording: single cells and small plus-shaped
+markers that our game draws in color 13 where the recording shows 11 or 14 (e.g., (31, 10), and a
+plus centered at (10, 52)). The layout matches, and the level completes on the human's action: we
+accept frames within `MAX_CELLS_DIFFERING` cells.
 Some recordings (all of cn04's) start with an action instead of the opening RESET: their first
 action belongs to the segment, and there is no recorded opening frame to check.
 """
@@ -75,7 +77,7 @@ V10_EFFORT = 0.3
 TEST_GAMES = ["ar25", "dc22", "g50t", "r11l", "sc25", "sp80", "su15", "vc33"]
 
 DATASET_DIR = "../show-dont-tell-arc/notebooks/data/public_games-dataset"
-MAX_CELLS_DIFFERING = 8  # A replayed frame matches the recording within this many cells (s5i5: up to 6 counter cells)
+MAX_CELLS_DIFFERING = 8  # A replayed frame matches the recording within this many cells (s5i5: up to 6 marker cells)
 
 
 @dataclass

@@ -12,7 +12,7 @@ calls, and importance-sampling loss (ratio 1 at the start: the old logprobs come
 
 Every `--eval_every` steps (and at step 0), we teacher-force held-out human segments of the test
 games (levels 1-3, the median-length segment of each) and score the action tokens with no thought
-and after the checkpoint's own thought (`arc_generator.eval_trace`). Every `--rollout_every` steps, a
+and after the checkpoint's own thought (`arc.eval_trace`). Every `--rollout_every` steps, a
 background thread plays `--rollout_games` (default: the test games), one try per level, levels in
 order until one fails.
 
@@ -37,10 +37,8 @@ import numpy as np
 import tinker
 from dotenv import load_dotenv
 
-from act_prm.generator.act_prm.arc_generator import e_step_trace, eval_trace, sft_trace, summarize_eval
 from act_prm.environments.arc_agi3.human_traces import TEST_GAMES, get_splits, load_traces
-from act_prm.generator.act_prm.arc_policy import ArcPolicy
-from act_prm.generator.act_prm.arc_generator import play_game
+from act_prm.generator.act_prm.arc import ArcActPrmLLM, e_step_trace, eval_trace, play_game, sft_trace, summarize_eval
 from act_prm.trainer.trainers.tinker import get_client
 
 logger = logging.getLogger("arc_act_prm")
@@ -79,7 +77,7 @@ def append_jsonl(path: str, record: dict[str, Any]) -> None:
         file.write(json.dumps(record) + "\n")
 
 
-def run_eval(policy: ArcPolicy, splits: dict[str, list], step: int, args: argparse.Namespace, out_dir: str) -> dict[str, float]:
+def run_eval(llm: ArcActPrmLLM, splits: dict[str, list], step: int, args: argparse.Namespace, out_dir: str) -> dict[str, float]:
     """
     Teacher-force the held-out test-game segments with the current weights; log the means, overall
     and per level.
@@ -87,7 +85,7 @@ def run_eval(policy: ArcPolicy, splits: dict[str, list], step: int, args: argpar
     start = time.time()
     traces = splits["eval"]
     with ThreadPoolExecutor(8) as pool:
-        results = list(pool.map(lambda t: eval_trace(policy, t, max_steps=args.eval_max_steps,
+        results = list(pool.map(lambda t: eval_trace(llm, t, max_steps=args.eval_max_steps,
                                                      max_thought_tokens=args.max_thought_tokens), traces))
     metrics: dict[str, float] = {f"test/{k}": v for k, v in summarize_eval([r for rs in results for r in rs]).items()}
     for level in sorted({t.level for t in traces}):
@@ -106,12 +104,12 @@ def run_rollouts(sampler_path: str, step: int, games: list[str], args: argparse.
     """
     Play each game with a saved checkpoint, one try per level (run in a background thread).
     """
-    policy = ArcPolicy(args.model, thought_style=args.thought_style)
-    policy.set_sampling_client(tinker.ServiceClient().create_sampling_client(model_path=sampler_path))
+    llm = ArcActPrmLLM(args.model, thought_style=args.thought_style)
+    llm.set_sampling_client(tinker.ServiceClient().create_sampling_client(model_path=sampler_path))
 
     def play(game: str) -> dict[str, Any]:
         try:
-            return play_game(policy, game, max_levels=args.rollout_max_levels)
+            return play_game(llm, game, max_levels=args.rollout_max_levels)
         except Exception as error:  # A failed rollout must not stop training
             return {"game": game, "error": repr(error)[:300]}
 
@@ -144,14 +142,14 @@ def main() -> None:
 
     service_client = tinker.ServiceClient()
     training_client = service_client.create_lora_training_client(base_model=args.model, rank=args.lora_rank)
-    policy = ArcPolicy(args.model, thought_style=args.thought_style)
-    policy.set_sampling_client(get_client(training_client.save_weights_and_get_sampling_client()))
+    llm = ArcActPrmLLM(args.model, thought_style=args.thought_style)
+    llm.set_sampling_client(get_client(training_client.save_weights_and_get_sampling_client()))
     threads: list[threading.Thread] = []
 
     order: list[int] = []
     for step in range(args.num_batches + 1):
         if step % args.eval_every == 0:
-            run_eval(policy, splits, step, args, out_dir)
+            run_eval(llm, splits, step, args, out_dir)
         if step % args.save_every == 0 or step == args.num_batches:
             path = training_client.save_weights_for_sampler(name=f"{args.name}_step_{step:04d}").result().path
             append_jsonl(os.path.join(out_dir, "checkpoints.jsonl"), {"step": step, "sampler_path": path})
@@ -168,8 +166,8 @@ def main() -> None:
             order += random.sample(range(len(train)), len(train))
         batch = [train[i] for i in order[:args.batch_size]]
         order = order[args.batch_size:]
-        fn = ((lambda t: e_step_trace(policy, t, group_size=args.group_size, max_thought_tokens=args.max_thought_tokens))
-              if args.mode == "G" else (lambda t: sft_trace(policy, t)))
+        fn = ((lambda t: e_step_trace(llm, t, group_size=args.group_size, max_thought_tokens=args.max_thought_tokens))
+              if args.mode == "G" else (lambda t: sft_trace(llm, t)))
         with ThreadPoolExecutor(args.workers) as pool:
             records = list(pool.map(fn, batch))
         e_seconds = time.time() - start
@@ -182,7 +180,7 @@ def main() -> None:
             output = training_client.forward_backward(datums[i:i + args.datums_per_call], loss_fn="importance_sampling").result()
             losses.append(float((getattr(output, "metrics", None) or {}).get("loss:sum", 0.0)))
         training_client.optim_step(tinker.AdamParams(learning_rate=args.learning_rate)).result()
-        policy.set_sampling_client(get_client(training_client.save_weights_and_get_sampling_client()))
+        llm.set_sampling_client(get_client(training_client.save_weights_and_get_sampling_client()))
 
         steps = [r for recs in records for r in recs]
         metrics: dict[str, Any] = {"step": step + 1, "traces": [f"{t.game}/L{t.level + 1}/{t.guid[:8]}" for t in batch],
