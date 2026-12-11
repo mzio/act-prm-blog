@@ -51,6 +51,7 @@ Example:
 """
 
 import json
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -60,6 +61,7 @@ import numpy as np
 import tinker
 
 from ...environments.arc_agi3 import ArcAgi3Env
+from ...environments.arc_agi3.prompts import ACTION_NOTE
 from ...environments.arc_agi3.context import THINKING_LEAD, THOUGHT_BOS, THOUGHT_EOS, THOUGHT_STYLES, ChatContext, get_thought_parts
 from ...environments.arc_agi3.human_traces import V10_EFFORT, V10_ENV, V10_KEEP_IMAGES, HumanTrace, get_state_messages, get_tool_call
 from ...llm_handlers.tinker_multimodal import TinkerMultimodalLLM, get_datum, get_text_tokens
@@ -75,16 +77,27 @@ class ArcActPrmLLM(TinkerMultimodalLLM):
         thought_style (str): How a thought appears in the turn: "tagged", "commentary" or "thinking".
         thought_lead (str): The words that open every sampled thought (`THINKING_LEAD` for "thinking",
             none otherwise); they are part of the thought.
+        action_note (bool): Whether every prompt's system prompt ends with `ACTION_NOTE` (first-person
+            commentary that names actions by their schema names), and the reflect request asks for the
+            same.
     """
 
     def __init__(self, model: str = "thinkingmachines/Inkling-2-Mini:peft:65536:free", effort: float = V10_EFFORT,
-                 request_timeout: float = 600.0, thought_style: str = "tagged") -> None:
+                 request_timeout: float = 600.0, thought_style: str = "tagged", action_note: bool = False) -> None:
         if thought_style not in THOUGHT_STYLES:
             raise ValueError(f"thought_style must be one of {THOUGHT_STYLES}, got {thought_style!r}")
         super().__init__(model=model, effort=effort, request_timeout=request_timeout, tool_format="native",
                          tools=[{"name": "game_action", "parameters": {}}])
         self.thought_style = thought_style
         self.thought_lead = THINKING_LEAD if thought_style == "thinking" else ""
+        self.action_note = action_note
+
+    def get_messages(self, system_prompt: str, tools: list[dict[str, Any]], messages: list[dict[str, Any]]) -> list[Any]:
+        """
+        Return the conversation with the system prompt (plus `ACTION_NOTE`, when on) and the tool
+        declaration in front.
+        """
+        return super().get_messages(system_prompt + (ACTION_NOTE if self.action_note else ""), tools, messages)
 
     # ------------
     # Turn formats
@@ -173,6 +186,16 @@ REFLECT_REQUEST = (
     "last action, or that nothing did), then why this action is the next step. Refer to cells by "
     "(x, y) and colors by what you see."
 )
+# The reflect request with `action_note`: first-person commentary that names actions as the
+# `game_action` schema does (ACTION1, ACTION6 at (x, y)), not as clicks or key presses
+REFLECT_REQUEST_NOTE = (
+    "Your next action was:\n{action}\n\n"
+    "Write the commentary you wrote just before this action, in the first person (\"I\"). Older "
+    "frames are hidden from you, so your commentary is your only record of them. In one to three short "
+    "sentences: first note what the latest frame showed that matters (what your last action changed, "
+    "or that nothing changed), then which action you take next and why. Name actions by their schema "
+    "names (e.g., ACTION1, or ACTION6 at (x, y)), not as clicks or key presses."
+)
 
 
 def format_action(args: dict[str, Any]) -> str:
@@ -180,6 +203,30 @@ def format_action(args: dict[str, Any]) -> str:
     Return a `game_action` call as text, for the reflect request.
     """
     return f"game_action({json.dumps(args)})"
+
+
+# The directions of the arrow-key actions (ACTION1-4), as words a thought would use
+DIRECTION_WORDS = {"ACTION1": r"up|upward|upwards", "ACTION2": r"down|downward|downwards",
+                   "ACTION3": r"left|leftward|leftwards", "ACTION4": r"right|rightward|rightwards"}
+
+
+def names_action(thought: str, args: dict[str, Any]) -> bool:
+    """
+    Return whether a thought names an action: its (x, y) for a click; its name, or its direction for
+    an arrow key, otherwise.
+    """
+    if "x" in args and "y" in args:
+        return bool(re.search(rf"\b{args['x']}\s*,\s*{args['y']}\b", thought))
+    name = args.get("action", "")
+    words = DIRECTION_WORDS.get(name)
+    return name in thought or bool(words and re.search(rf"\b({words})\b", thought, re.IGNORECASE))
+
+
+def uses_schema_names(thought: str) -> bool:
+    """
+    Return whether a thought names an action by its schema name (e.g., ACTION1, RESET).
+    """
+    return bool(re.search(r"\b(ACTION[1-7]|RESET)\b", thought))
 
 
 def em_weights(rewards: list[float]) -> np.ndarray:
@@ -214,7 +261,8 @@ def get_reflect_prompt(llm: ArcActPrmLLM, trace: HumanTrace, t: int, committed: 
     request, and an open thought.
     """
     messages = get_state_messages(trace, t, thoughts=committed, thought_style=llm.thought_style)
-    messages.append({"role": "user", "content": REFLECT_REQUEST.format(action=format_action(trace.actions[t]))})
+    request = REFLECT_REQUEST_NOTE if llm.action_note else REFLECT_REQUEST
+    messages.append({"role": "user", "content": request.format(action=format_action(trace.actions[t]))})
     prompt = llm.render_input(trace.system_prompt, trace.tools, messages)
     return llm.append(prompt, llm.thought_prefill())
 

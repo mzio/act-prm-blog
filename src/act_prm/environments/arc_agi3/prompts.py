@@ -119,6 +119,18 @@ OFFICIAL_ACTION_NOTE = (
     "Take each action by calling `game_action` (one per turn); for ACTION6 pass `x` and `y`."
 )
 
+# Tell the policy how to narrate (`ArcActPrmLLM(action_note=True)`): its text before a tool call is
+# first-person commentary that cannot act, and names actions as the `game_action` schema does
+ACTION_NOTE = (
+    "\n\n## Commentary and actions\n\n"
+    "Before each `game_action` call, write a short commentary in the first person. The commentary "
+    "itself cannot act: describing a click or a key press does nothing. The only way to act is to call "
+    "`game_action` with one of the available actions in its schema. So refer to actions by their "
+    "schema names, not as clicks or key presses: for example, \"ACTION1 moved the blue square up one "
+    "row, so I'll call ACTION1 again to bring it to the red circle\", or \"I'll try ACTION6 at "
+    "(12, 40) to see whether the gray cell there responds\"."
+)
+
 # Store this in place of the frames when `record_frames` is off. The policy's prompt gets the real
 # frames in its place (`ArcAgi3State.policy_only_text`).
 FRAMES_NOT_RECORDED = "[frames shown to the agent; not recorded]"

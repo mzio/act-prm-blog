@@ -38,7 +38,8 @@ import tinker
 from dotenv import load_dotenv
 
 from act_prm.environments.arc_agi3.human_traces import TEST_GAMES, get_splits, load_traces
-from act_prm.generator.act_prm.arc import ArcActPrmLLM, e_step_trace, eval_trace, play_game, sft_trace, summarize_eval
+from act_prm.generator.act_prm.arc import (ArcActPrmLLM, e_step_trace, eval_trace, names_action, play_game, sft_trace, summarize_eval,
+                                       uses_schema_names)
 from act_prm.trainer.trainers.tinker import get_client
 
 logger = logging.getLogger("arc_act_prm")
@@ -59,6 +60,8 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--thought_style", choices=["tagged", "commentary", "thinking"], default="tagged",
                         help="A thought as a <thought> text, untagged commentary, or the native thinking")
     parser.add_argument("--max_thought_tokens", type=int, default=96)
+    parser.add_argument("--action_note", action="store_true",
+                        help="Ask for first-person commentary that names actions by their schema names")
     parser.add_argument("--datums_per_call", type=int, default=64)
     parser.add_argument("--eval_every", type=int, default=10)
     parser.add_argument("--eval_max_steps", type=int, default=30, help="Most actions scored per eval trace")
@@ -118,7 +121,7 @@ def run_rollouts(sampler_path: str, step: int, games: list[str], args: argparse.
     """
     Play each game with a saved checkpoint, one try per level (run in a background thread).
     """
-    llm = ArcActPrmLLM(args.model, thought_style=args.thought_style)
+    llm = ArcActPrmLLM(args.model, thought_style=args.thought_style, action_note=args.action_note)
     llm.set_sampling_client(tinker.ServiceClient().create_sampling_client(model_path=sampler_path))
 
     def play(game: str) -> dict[str, Any]:
@@ -156,7 +159,7 @@ def main() -> None:
 
     service_client = tinker.ServiceClient()
     training_client = service_client.create_lora_training_client(base_model=args.model, rank=args.lora_rank)
-    llm = ArcActPrmLLM(args.model, thought_style=args.thought_style)
+    llm = ArcActPrmLLM(args.model, thought_style=args.thought_style, action_note=args.action_note)
     llm.set_sampling_client(get_client(training_client.save_weights_and_get_sampling_client()))
     threads: list[threading.Thread] = []
 
@@ -208,6 +211,9 @@ def main() -> None:
                 "likelihood_mean": float(np.mean([np.mean(r.likelihoods) for r in steps])),
                 "likelihood_best": float(np.mean([max(r.likelihoods) for r in steps])),
                 "weight_max": float(np.mean([max(r.weights) for r in steps])),
+                "names_action": float(np.mean([names_action(z, r.action) for r in steps for z in r.thoughts])),
+                "best_names_action": float(np.mean([names_action(r.thoughts[r.best], r.action) for r in steps])),
+                "schema_names": float(np.mean([uses_schema_names(z) for r in steps for z in r.thoughts])),
             })
             for trace, recs in zip(batch, records):
                 for r in recs:
