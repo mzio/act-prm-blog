@@ -90,7 +90,7 @@ def get_reflect_prompt(policy: ArcPolicy, trace: HumanTrace, t: int, committed: 
     Return the action-first prompt for action t: the state (with committed thoughts), the reflect
     request, and an open thought.
     """
-    messages = get_state_messages(trace, t, thoughts=committed)
+    messages = get_state_messages(trace, t, thoughts=committed, thought_style=policy.thought_style)
     messages.append({"role": "user", "content": REFLECT_REQUEST.format(action=format_action(trace.actions[t]))})
     prompt = policy.render_state(trace.system_prompt, trace.tools, messages)
     return policy.append(prompt, policy.thought_prefill())
@@ -113,22 +113,23 @@ def score_actions(policy: ArcPolicy, prompt: tinker.ModelInput, turns: list[list
 
 
 def e_step_trace(policy: ArcPolicy, trace: HumanTrace, group_size: int = 4, thoughts_in_context: bool = True,
-                 train_targets: str = "both", temperature: float = 1.0) -> list[StepRecord]:
+                 train_targets: str = "both", temperature: float = 1.0,
+                 max_thought_tokens: int = MAX_THOUGHT_TOKENS) -> list[StepRecord]:
     """
     Run the E-step over a trace, action by action (each state shows the thoughts committed so far).
     """
     records, committed = [], []
     for t, args in enumerate(trace.actions):
         reflect = get_reflect_prompt(policy, trace, t, committed if thoughts_in_context else [])
-        samples = policy.sample_thoughts(reflect, group_size, MAX_THOUGHT_TOKENS, temperature)
+        samples = policy.sample_thoughts(reflect, group_size, max_thought_tokens, temperature)
         thoughts = [text for text, _, _ in samples]
         state = policy.render_state(trace.system_prompt, trace.tools,
-                                    get_state_messages(trace, t, thoughts=committed if thoughts_in_context else None))
+                                    get_state_messages(trace, t, thoughts=committed if thoughts_in_context else None, thought_style=policy.thought_style))
         action = policy.action_tokens(args)
         turns = [policy.thought_tokens(z) + action for z in thoughts]
         likelihoods, turn_logprobs = score_actions(policy, state, turns, len(action))
         lengths = [len(tokens) for _, tokens, _ in samples]
-        rewards = [lik - LENGTH_PENALTY * min(1.0, n / MAX_THOUGHT_TOKENS) for lik, n in zip(likelihoods, lengths)]
+        rewards = [lik - LENGTH_PENALTY * min(1.0, n / max_thought_tokens) for lik, n in zip(likelihoods, lengths)]
         weights = em_weights(rewards)
         best = int(np.argmax(rewards))
         record = StepRecord(t=t, action=args, thoughts=thoughts, likelihoods=likelihoods, rewards=rewards,
@@ -167,7 +168,7 @@ def sft_trace(policy: ArcPolicy, trace: HumanTrace) -> list[StepRecord]:
 # Teacher-forced eval
 # ----------------------
 def eval_trace(policy: ArcPolicy, trace: HumanTrace, max_steps: int | None = None, temperature: float = 1.0,
-               thoughts_in_context: bool = True) -> list[dict[str, Any]]:
+               thoughts_in_context: bool = True, max_thought_tokens: int = MAX_THOUGHT_TOKENS) -> list[dict[str, Any]]:
     """
     Score each human action of a trace with no thought, and after a thought the checkpoint samples
     from the state (not trained on).
@@ -182,8 +183,8 @@ def eval_trace(policy: ArcPolicy, trace: HumanTrace, max_steps: int | None = Non
         action = policy.action_tokens(trace.actions[t])
         bare = policy.render_state(trace.system_prompt, trace.tools, get_state_messages(trace, t))
         with_own = policy.render_state(trace.system_prompt, trace.tools,
-                                       get_state_messages(trace, t, thoughts=own if thoughts_in_context else None))
-        thought = policy.sample_thoughts(policy.append(with_own, policy.thought_prefill()), 1, MAX_THOUGHT_TOKENS, temperature)[0][0]
+                                       get_state_messages(trace, t, thoughts=own if thoughts_in_context else None, thought_style=policy.thought_style))
+        thought = policy.sample_thoughts(policy.append(with_own, policy.thought_prefill()), 1, max_thought_tokens, temperature)[0][0]
         own.append(thought)
         no_thought, with_thought = policy.score_targets(
             [policy.append(bare, action), policy.append(with_own, policy.thought_tokens(thought) + action)],

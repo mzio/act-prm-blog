@@ -2,9 +2,15 @@
 Inkling-2-Mini on Tinker with images and native tool calls, for Act-PRM on ARC-AGI-3
 
 A prompt with images is a `tinker.ModelInput` of text and image chunks, not a list of token ids, so
-we keep prompts as `ModelInput`s and append the assistant turn's tokens as a text chunk:
-- a thought: `<|message_model|><|content_text|><thought>\\n{z}\\n</thought><|end_message|>`
-- an action: `<|message_model|>game_action<|content_invoke_tool_json|>{"name":"game_action","args":{...}}`
+we keep prompts as `ModelInput`s and append the assistant turn's tokens as a text chunk. An Inkling
+turn is a run of model messages: optional thinking, optional text, then the tool call. A thought
+takes one of three forms (`thought_style`):
+- "tagged": a text message, `<|message_model|><|content_text|><thought>\\n{z}\\n</thought><|end_message|>`
+- "commentary": a text message with no tags, `<|message_model|><|content_text|>{z}<|end_message|>`
+  (narration before the tool call)
+- "thinking": the native chain of thought, `<|message_model|><|content_thinking|>{z}<|end_message|>`
+  (the renderer keeps past turns' thinking in the prompt when the messages carry it)
+An action: `<|message_model|>game_action<|content_invoke_tool_json|>{"name":"game_action","args":{...}}`
   `<|end_message|><|content_model_end_sampling|>` (Inkling's native tool call)
 
 `check_turn_tokens` compares these with the renderer's own SFT rendering of the same turn.
@@ -29,6 +35,21 @@ from ..llm_handlers.tinker import TinkerLLM
 from .human_traces import V10_EFFORT
 
 THOUGHT_BOS, THOUGHT_EOS = "<thought>", "</thought>"
+THOUGHT_STYLES = ("tagged", "commentary", "thinking")
+# Asked for a thought, the native thinking first restates the request ("We need to write the
+# thought...", 33 of 36 base-model samples), often quoting the action it was given. An in-character
+# opening keeps it a player's thought (0 of 12 restated or quoted the action) that ends in ~90 tokens
+THINKING_LEAD = "Looking at the latest frame,"
+
+
+def get_thought_parts(thought: str, thought_style: str = "tagged") -> list[dict[str, Any]]:
+    """
+    Return a thought as an assistant message's content parts, in a thought style.
+    """
+    if thought_style == "thinking":
+        return [{"type": "thinking", "thinking": thought}]
+    text = f"{THOUGHT_BOS}\n{thought}\n{THOUGHT_EOS}" if thought_style == "tagged" else thought
+    return [{"type": "text", "text": text}]
 
 
 def get_tool_specs(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -59,12 +80,19 @@ class ArcPolicy:
         model_name (str): The Tinker base model.
         llm (TinkerLLM): The text handler (tokenizer, renderer, special tokens, native tool calls).
         effort (float): The thinking effort in the prompt (v10: 0.3).
+        thought_style (str): How a thought appears in the turn: "tagged", "commentary" or "thinking".
+        thought_lead (str): The words that open every sampled thought (`THINKING_LEAD` for "thinking",
+            none otherwise); they are part of the thought.
         sampling_client (tinker.SamplingClient | None): The policy's current weights.
     """
 
     def __init__(self, model_name: str = "thinkingmachines/Inkling-2-Mini:peft:65536:free",
-                 effort: float = V10_EFFORT, request_timeout: float = 1800.0) -> None:
+                 effort: float = V10_EFFORT, request_timeout: float = 1800.0, thought_style: str = "tagged") -> None:
+        if thought_style not in THOUGHT_STYLES:
+            raise ValueError(f"thought_style must be one of {THOUGHT_STYLES}, got {thought_style!r}")
         self.model_name = model_name
+        self.thought_style = thought_style
+        self.thought_lead = THINKING_LEAD if thought_style == "thinking" else ""
         self.llm = TinkerLLM(model=model_name, effort=effort, request_timeout=request_timeout,
                              tool_format="native", tools=[{"name": "game_action", "parameters": {}}])
         self.renderer = self.llm.renderer
@@ -99,17 +127,28 @@ class ArcPolicy:
         """
         return tinker.ModelInput(chunks=[*model_input.chunks, tinker.types.EncodedTextChunk(tokens=list(tokens))])
 
+    def thought_header(self) -> list[int]:
+        """
+        Return the header of a thought's message: a text message, or a thinking one.
+        """
+        if self.thought_style == "thinking":
+            return [self.llm.assistant_header[0], int(self.tokenizer.tml_tokenizer.encode_special("content_thinking"))]
+        return list(self.llm.assistant_header)
+
     def thought_tokens(self, thought: str) -> list[int]:
         """
-        Return a thought as a text message (the start of the assistant turn).
+        Return a thought as its message (the start of the assistant turn), in the thought style.
         """
-        return self.llm.assistant_header + self.llm.encode(f"{THOUGHT_BOS}\n{thought}\n{THOUGHT_EOS}") + [self.llm.end_message]
+        text = f"{THOUGHT_BOS}\n{thought}\n{THOUGHT_EOS}" if self.thought_style == "tagged" else thought
+        return self.thought_header() + self.llm.encode(text) + [self.llm.end_message]
 
     def thought_prefill(self) -> list[int]:
         """
-        Return the tokens that open a thought: the text message header and "<thought>\\n".
+        Return the tokens that open a thought: its message header, then "<thought>\\n" when tagged, or
+        the thought's lead.
         """
-        return self.llm.assistant_header + self.llm.encode(f"{THOUGHT_BOS}\n")
+        opening = f"{THOUGHT_BOS}\n" if self.thought_style == "tagged" else self.thought_lead
+        return self.thought_header() + (self.llm.encode(opening) if opening else [])
 
     def action_tokens(self, args: dict[str, Any]) -> list[int]:
         """
@@ -153,7 +192,7 @@ class ArcPolicy:
         prompt = self.render_state(system_prompt, tools, messages)
         turn = (self.thought_tokens(thought) if thought is not None else []) + self.action_tokens(args)
         ours = get_text_tokens(self.append(prompt, turn))
-        reply = {"role": "assistant", "content": f"{THOUGHT_BOS}\n{thought}\n{THOUGHT_EOS}" if thought is not None else "",
+        reply = {"role": "assistant", "content": get_thought_parts(thought, self.thought_style) if thought is not None else "",
                  "tool_calls": [get_tool_call(args, 999)]}
         model_input, _ = self.renderer.build_supervised_example(self.get_messages(system_prompt, tools, messages) + [reply],
                                                                 effort=self.effort)
@@ -181,11 +220,17 @@ class ArcPolicy:
                         temperature: float = 1.0) -> list[tuple[str, list[int], list[float]]]:
         """
         Sample thoughts after a prompt that ends with `thought_prefill()`; return each thought's
-        text, and the sampled tokens and logprobs (through "</thought>" when it stopped there).
+        text, and the sampled tokens and logprobs (through "</thought>" when tagged, or the
+        message's end, when it stopped there).
         """
+        if self.thought_style == "tagged":
+            stop: list[str] | list[int] = [THOUGHT_EOS]
+        else:
+            stop = [self.llm.end_message]
         out = []
-        for tokens, logprobs in self.sample(model_input, num_samples, max_tokens, temperature, stop=[THOUGHT_EOS]):
-            text = self.decode(tokens).split(THOUGHT_EOS)[0].strip()
+        for tokens, logprobs in self.sample(model_input, num_samples, max_tokens, temperature, stop=stop):
+            body = [t for t in tokens if t != self.llm.end_message]
+            text = (self.thought_lead + self.decode(body).split(THOUGHT_EOS)[0]).strip()
             out.append((text or "(no thought)", tokens, logprobs))
         return out
 
@@ -221,6 +266,16 @@ class ArcPolicy:
                         "nll": float(-np.mean(logprobs)),
                         "token_acc": float(np.mean(top1)), "exact": bool(all(top1))})
         return out
+
+    def parse_parts(self, tokens: list[int]) -> list[dict[str, Any]]:
+        """
+        Return a sampled turn's content parts (thinking and text).
+        """
+        message, _ = self.renderer.parse_response(list(tokens))
+        content = message.get("content", "")
+        if isinstance(content, str):
+            return [{"type": "text", "text": content}] if content else []
+        return [p for p in content if isinstance(p, dict) and p.get("type") in ("thinking", "text")]
 
     def parse_turn(self, tokens: list[int]) -> tuple[str, dict[str, Any] | None]:
         """

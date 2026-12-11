@@ -322,7 +322,7 @@ def get_tool_call(args: dict[str, Any], index: int) -> dict[str, Any]:
 
 
 def get_state_messages(trace: HumanTrace, t: int, thoughts: list[str] | None = None,
-                       keep_images: int = V10_KEEP_IMAGES) -> list[dict[str, Any]]:
+                       keep_images: int = V10_KEEP_IMAGES, thought_style: str = "tagged") -> list[dict[str, Any]]:
     """
     Return the conversation a policy sees before action `t` (no system prompt or tools): the task
     prompt, then each earlier action as a `game_action` call and the environment's reply. The newest
@@ -334,6 +334,8 @@ def get_state_messages(trace: HumanTrace, t: int, thoughts: list[str] | None = N
         thoughts (list[str] | None): Thoughts to show before the earlier actions (the first
             `len(thoughts)` of them), as each assistant turn's text.
         keep_images (int): Observations that keep their images, newest first.
+        thought_style (str): How thoughts appear: "tagged" ("<thought>" text), "commentary" (plain
+            text) or "thinking" (the native chain of thought).
 
     Returns:
         list[dict[str, Any]]: The messages, with content parts ({"type": "text"} / {"type": "image"}).
@@ -351,9 +353,10 @@ def get_state_messages(trace: HumanTrace, t: int, thoughts: list[str] | None = N
         else:
             messages.append({"role": "user", "content": parts})
         if i < t:
-            text = f"<thought>\n{thoughts[i]}\n</thought>" if thoughts is not None and i < len(thoughts) else ""
-            messages.append({"role": "assistant", "content": [{"type": "text", "text": text}] if text else [],
-                             "tool_calls": [get_tool_call(trace.actions[i], i)]})
+            from .policy import get_thought_parts
+
+            parts = get_thought_parts(thoughts[i], thought_style) if thoughts is not None and i < len(thoughts) else []
+            messages.append({"role": "assistant", "content": parts, "tool_calls": [get_tool_call(trace.actions[i], i)]})
     for index in image_indices[:max(0, len(image_indices) - keep_images)]:
         messages[index] = {**messages[index], "content": [p for p in messages[index]["content"] if p["type"] != "image"]}
     return copy.deepcopy(messages)

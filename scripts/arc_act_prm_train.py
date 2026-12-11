@@ -58,6 +58,9 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--num_batches", type=int, default=100)
     parser.add_argument("--batch_size", type=int, default=4, help="Human traces per step")
     parser.add_argument("--group_size", type=int, default=4, help="Thoughts per human action (G)")
+    parser.add_argument("--thought_style", choices=["tagged", "commentary", "thinking"], default="tagged",
+                        help="A thought as a <thought> text, untagged commentary, or the native thinking")
+    parser.add_argument("--max_thought_tokens", type=int, default=96)
     parser.add_argument("--datums_per_call", type=int, default=64)
     parser.add_argument("--eval_every", type=int, default=10)
     parser.add_argument("--eval_max_steps", type=int, default=30, help="Most actions scored per eval trace")
@@ -84,7 +87,8 @@ def run_eval(policy: ArcPolicy, splits: dict[str, list], step: int, args: argpar
     start = time.time()
     traces = splits["eval"]
     with ThreadPoolExecutor(8) as pool:
-        results = list(pool.map(lambda t: eval_trace(policy, t, max_steps=args.eval_max_steps), traces))
+        results = list(pool.map(lambda t: eval_trace(policy, t, max_steps=args.eval_max_steps,
+                                                     max_thought_tokens=args.max_thought_tokens), traces))
     metrics: dict[str, float] = {f"test/{k}": v for k, v in summarize_eval([r for rs in results for r in rs]).items()}
     for level in sorted({t.level for t in traces}):
         rows = [r for t, rs in zip(traces, results) if t.level == level for r in rs]
@@ -102,7 +106,7 @@ def run_rollouts(sampler_path: str, step: int, games: list[str], args: argparse.
     """
     Play each game with a saved checkpoint, one try per level (run in a background thread).
     """
-    policy = ArcPolicy(args.model)
+    policy = ArcPolicy(args.model, thought_style=args.thought_style)
     policy.set_sampling_client(tinker.ServiceClient().create_sampling_client(model_path=sampler_path))
 
     def play(game: str) -> dict[str, Any]:
@@ -140,7 +144,7 @@ def main() -> None:
 
     service_client = tinker.ServiceClient()
     training_client = service_client.create_lora_training_client(base_model=args.model, rank=args.lora_rank)
-    policy = ArcPolicy(args.model)
+    policy = ArcPolicy(args.model, thought_style=args.thought_style)
     policy.set_sampling_client(get_client(training_client.save_weights_and_get_sampling_client()))
     threads: list[threading.Thread] = []
 
@@ -164,7 +168,8 @@ def main() -> None:
             order += random.sample(range(len(train)), len(train))
         batch = [train[i] for i in order[:args.batch_size]]
         order = order[args.batch_size:]
-        fn = (lambda t: e_step_trace(policy, t, group_size=args.group_size)) if args.mode == "G" else (lambda t: sft_trace(policy, t))
+        fn = ((lambda t: e_step_trace(policy, t, group_size=args.group_size, max_thought_tokens=args.max_thought_tokens))
+              if args.mode == "G" else (lambda t: sft_trace(policy, t)))
         with ThreadPoolExecutor(args.workers) as pool:
             records = list(pool.map(fn, batch))
         e_seconds = time.time() - start

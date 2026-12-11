@@ -3,9 +3,10 @@ Play ARC-AGI-3 games with a Tinker policy: one try per level, the v10 env and co
 
 Each level is its own episode, as in show-dont-tell-arc's v10 rollouts: its context starts at the
 level's first frame (`ChatContext` with `keep_images: 2`, system prompt and the `game_action` tool
-declared). Each turn, the policy samples its turn freely: it may think (effort 0.3), write a
-"<thought>" text, and call `game_action` natively. History keeps each turn's text and tool call,
-not its thinking. A level ends when it completes, the game ends, or its budget (2x the human
+declared). Each turn, the policy samples its turn freely: it may think (effort 0.3), write text
+(a "<thought>" or commentary), and call `game_action` natively. History keeps each turn's text and
+tool call, and its thinking only when the policy's thoughts are its thinking
+(`thought_style: thinking`), as in training. A level ends when it completes, the game ends, or its budget (2x the human
 baseline) runs out; the game ends at the first failed level.
 """
 
@@ -30,7 +31,7 @@ def play_level(policy: ArcPolicy, env: ArcAgi3Env, level: int, max_tokens: int =
         the environment's reply.
     """
     state = env.reset(sample_id=level, generation_id=0)
-    context = ChatContext(keep_images=V10_KEEP_IMAGES)
+    context = ChatContext(keep_images=V10_KEEP_IMAGES, keep_thinking=policy.thought_style == "thinking")
     context.start(state)
     turns, reward, done, start = [], 0.0, False, time.time()
     limit = max_turns or int(getattr(state, "turn_limit", 0) or 200)
@@ -41,7 +42,9 @@ def play_level(policy: ArcPolicy, env: ArcAgi3Env, level: int, max_tokens: int =
         except ValueError:  # The context is full
             break
         text, args = policy.parse_turn(tokens)
-        reply: dict[str, Any] = {"role": "assistant", "content": [{"type": "text", "text": text}] if text else []}
+        parts = policy.parse_parts(tokens)
+        thinking = "".join(p.get("thinking", "") for p in parts if p["type"] == "thinking")
+        reply: dict[str, Any] = {"role": "assistant", "content": parts}
         if args is not None:
             from tinker_cookbook.renderers import ToolCall
 
@@ -55,14 +58,16 @@ def play_level(policy: ArcPolicy, env: ArcAgi3Env, level: int, max_tokens: int =
         state, reward, done = result.state, float(result.reward), bool(result.done)
         context.observe(state)
         reply_text = str((state.new_messages[-1].get("output") or state.new_messages[-1].get("content")) if state.new_messages else "")
-        turns.append({"text": text[:600], "action": args, "num_tokens": len(tokens), "env": reply_text[:200]})
+        turns.append({"text": text[:600], "thinking": thinking[:600], "action": args, "num_tokens": len(tokens),
+                      "env": reply_text[:200]})
         if done:
             break
     final = turns[-1]["env"] if turns else ""
     return {
         "level": level, "solved": final.startswith(f"# LEVEL {level + 1} COMPLETE"), "reward": reward, "done": done,
         "num_turns": len(turns), "actions": sum(t["action"] is not None for t in turns),
-        "thought_turns": sum(t["text"].lstrip().startswith("<thought>") for t in turns),
+        "text_turns": sum(bool(t["text"].strip()) for t in turns),
+        "thinking_turns": sum(bool(t["thinking"].strip()) for t in turns),
         "no_action_turns": sum(t["action"] is None for t in turns),
         "final": final[:200], "seconds": round(time.time() - start, 1), "turns": turns,
     }
