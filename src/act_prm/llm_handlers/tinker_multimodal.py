@@ -18,6 +18,9 @@ Example:
 """
 
 import json
+import logging
+import time
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -26,6 +29,8 @@ from tinker_cookbook.renderers import Message
 from tinker_cookbook.supervised.common import create_rightshifted_model_input_and_leftshifted_targets
 
 from .tinker import TinkerLLM
+
+logger = logging.getLogger(__name__)
 
 
 def get_tool_specs(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -81,7 +86,12 @@ class TinkerMultimodalLLM(TinkerLLM):
     It keeps `TinkerLLM`'s tokenizer, renderer, special tokens and native tool-call encoding, and adds
     methods on `ModelInput`s. They have their own names (`sample_input`, not `sample`), as
     `TinkerLLM`'s methods take token lists.
+
+    Each Tinker request waits at most `request_timeout` seconds and is resubmitted up to
+    `max_retries` times when it fails or times out (Tinker sampling can stall for long stretches).
     """
+
+    max_retries: int = 3
 
     # ---------
     # Rendering
@@ -126,6 +136,20 @@ class TinkerMultimodalLLM(TinkerLLM):
             raise RuntimeError("No sampling client: call set_sampling_client first")
         return self.sampling_client
 
+    def _with_retries(self, submit: Callable[[], Any]) -> Any:
+        """
+        Submit a Tinker request and wait for its result; on a failure or timeout, resubmit it, up to
+        `max_retries` times, then raise the last error.
+        """
+        for attempt in range(self.max_retries + 1):
+            try:
+                return submit().result(timeout=self.request_timeout)
+            except Exception as error:  # Timeouts, dropped connections, server errors
+                if attempt == self.max_retries:
+                    raise
+                logger.warning("Tinker request failed (%r); retry %d of %d", error, attempt + 1, self.max_retries)
+                time.sleep(min(60, 5 * 2 ** attempt))
+
     def sample_input(self, model_input: tinker.ModelInput, num_samples: int = 1, max_tokens: int = 96,
                      temperature: float = 1.0, stop: list[str] | list[int] | None = None) -> list[tuple[list[int], list[float]]]:
         """
@@ -134,7 +158,7 @@ class TinkerMultimodalLLM(TinkerLLM):
         """
         params = tinker.SamplingParams(max_tokens=max_tokens, temperature=temperature,
                                        stop=stop if stop is not None else self.renderer.get_stop_sequences())
-        response = self._client().sample(model_input, num_samples=num_samples, sampling_params=params).result(timeout=self.request_timeout)
+        response = self._with_retries(lambda: self._client().sample(model_input, num_samples=num_samples, sampling_params=params))
         return [(list(s.tokens), [float(x) for x in (s.logprobs or [])]) for s in response.sequences]
 
     def compute_input_logprobs(self, model_inputs: list[tinker.ModelInput]) -> list[list[float | None]]:
@@ -142,7 +166,13 @@ class TinkerMultimodalLLM(TinkerLLM):
         Return each sequence's per-position logprobs (None for the first position), in parallel.
         """
         futures = [self._client().compute_logprobs(m) for m in model_inputs]
-        return [list(f.result(timeout=self.request_timeout)) for f in futures]
+        out = []
+        for model_input, future in zip(model_inputs, futures):
+            try:
+                out.append(list(future.result(timeout=self.request_timeout)))
+            except Exception:  # Resubmit this one request, with retries
+                out.append(list(self._with_retries(lambda m=model_input: self._client().compute_logprobs(m))))
+        return out
 
     def score_targets(self, model_inputs: list[tinker.ModelInput], num_targets: list[int]) -> list[dict[str, Any]]:
         """
@@ -160,7 +190,12 @@ class TinkerMultimodalLLM(TinkerLLM):
                    for m, n in zip(model_inputs, num_targets)]
         out = []
         for model_input, n, future in zip(model_inputs, num_targets, futures):
-            response = future.result(timeout=self.request_timeout)
+            try:
+                response = future.result(timeout=self.request_timeout)
+            except Exception:  # Resubmit this one request, with retries
+                response = self._with_retries(lambda m=model_input, k=n: self._client().sample(
+                    m, num_samples=1, sampling_params=params, include_prompt_logprobs=True, topk_prompt_logprobs=1,
+                    prompt_logprobs_last_n=k))
             targets = get_text_tokens(model_input)[-n:]
             logprobs = [float(x) for x in response.prompt_logprobs[-n:]]
             predicted = [int(k[0][0]) if k else -1 for k in response.topk_prompt_logprobs[-n:]]

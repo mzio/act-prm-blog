@@ -78,7 +78,7 @@ class ArcActPrmLLM(TinkerMultimodalLLM):
     """
 
     def __init__(self, model: str = "thinkingmachines/Inkling-2-Mini:peft:65536:free", effort: float = V10_EFFORT,
-                 request_timeout: float = 1800.0, thought_style: str = "tagged") -> None:
+                 request_timeout: float = 600.0, thought_style: str = "tagged") -> None:
         if thought_style not in THOUGHT_STYLES:
             raise ValueError(f"thought_style must be one of {THOUGHT_STYLES}, got {thought_style!r}")
         super().__init__(model=model, effort=effort, request_timeout=request_timeout, tool_format="native",

@@ -77,6 +77,20 @@ def append_jsonl(path: str, record: dict[str, Any]) -> None:
         file.write(json.dumps(record) + "\n")
 
 
+def skip_on_error(fn: Any, what: str) -> Any:
+    """
+    Wrap `fn(trace)` so a failure (e.g., Tinker requests that time out after their retries) skips
+    the trace and logs it, instead of ending the run.
+    """
+    def wrapped(trace: Any) -> Any:
+        try:
+            return fn(trace)
+        except Exception as error:
+            logger.warning("Skipping %s of %s/L%d/%s: %r", what, trace.game, trace.level + 1, trace.guid[:8], error)
+            return []
+    return wrapped
+
+
 def run_eval(llm: ArcActPrmLLM, splits: dict[str, list], step: int, args: argparse.Namespace, out_dir: str) -> dict[str, float]:
     """
     Teacher-force the held-out test-game segments with the current weights; log the means, overall
@@ -85,8 +99,8 @@ def run_eval(llm: ArcActPrmLLM, splits: dict[str, list], step: int, args: argpar
     start = time.time()
     traces = splits["eval"]
     with ThreadPoolExecutor(8) as pool:
-        results = list(pool.map(lambda t: eval_trace(llm, t, max_steps=args.eval_max_steps,
-                                                     max_thought_tokens=args.max_thought_tokens), traces))
+        results = list(pool.map(skip_on_error(lambda t: eval_trace(llm, t, max_steps=args.eval_max_steps,
+                                                                   max_thought_tokens=args.max_thought_tokens), "the eval"), traces))
     metrics: dict[str, float] = {f"test/{k}": v for k, v in summarize_eval([r for rs in results for r in rs]).items()}
     for level in sorted({t.level for t in traces}):
         rows = [r for t, rs in zip(traces, results) if t.level == level for r in rs]
@@ -169,9 +183,12 @@ def main() -> None:
         fn = ((lambda t: e_step_trace(llm, t, group_size=args.group_size, max_thought_tokens=args.max_thought_tokens))
               if args.mode == "G" else (lambda t: sft_trace(llm, t)))
         with ThreadPoolExecutor(args.workers) as pool:
-            records = list(pool.map(fn, batch))
+            records = list(pool.map(skip_on_error(fn, "the E-step" if args.mode == "G" else "the SFT datums"), batch))
         e_seconds = time.time() - start
         datums = [d for recs in records for r in recs for d in r.datums]
+        if not datums:
+            logger.warning("Step %d: every trace failed; skipping the update", step + 1)
+            continue
 
         # M-step: one optimizer step over every datum
         start = time.time()
