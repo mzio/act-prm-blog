@@ -12,7 +12,7 @@ calls, and importance-sampling loss (ratio 1 at the start: the old logprobs come
 
 Every `--eval_every` steps (and at step 0), we teacher-force held-out human segments of the test
 games (levels 1-3, the median-length segment of each) and score the action tokens with no thought
-and after the checkpoint's own thought (`act_prm_arc.eval_trace`). Every `--rollout_every` steps, a
+and after the checkpoint's own thought (`arc_generator.eval_trace`). Every `--rollout_every` steps, a
 background thread plays `--rollout_games` (default: the test games), one try per level, levels in
 order until one fails.
 
@@ -37,10 +37,10 @@ import numpy as np
 import tinker
 from dotenv import load_dotenv
 
-from act_prm.arc.act_prm_arc import e_step_trace, eval_trace, sft_trace, summarize_eval
-from act_prm.arc.human_traces import TEST_GAMES, get_splits, load_traces
-from act_prm.arc.policy import ArcPolicy
-from act_prm.arc.rollout import play_game
+from act_prm.generator.act_prm.arc_generator import e_step_trace, eval_trace, sft_trace, summarize_eval
+from act_prm.environments.arc_agi3.human_traces import TEST_GAMES, get_splits, load_traces
+from act_prm.generator.act_prm.arc_policy import ArcPolicy
+from act_prm.generator.act_prm.arc_generator import play_game
 from act_prm.trainer.trainers.tinker import get_client
 
 logger = logging.getLogger("arc_act_prm")
@@ -127,7 +127,7 @@ def main() -> None:
     args = get_args()
     load_dotenv(".env")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
-    for name in ("httpx", "tinker", "arc_agi", "act_prm.arc", "pyqwest", "PIL"):
+    for name in ("httpx", "tinker", "arc_agi", "act_prm.environments.arc_agi3", "pyqwest", "PIL"):
         logging.getLogger(name).setLevel(logging.WARNING)
     random.seed(args.seed)
     out_dir = os.path.join(args.log_dir, args.name)

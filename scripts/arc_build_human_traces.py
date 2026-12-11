@@ -11,7 +11,7 @@ import logging
 import os
 from concurrent.futures import ProcessPoolExecutor
 
-from act_prm.arc.human_traces import DATASET_DIR, build_traces, fits_single_try, is_valid, save_traces
+from act_prm.environments.arc_agi3.human_traces import DATASET_DIR, build_traces, fits_single_try, is_valid, save_traces
 
 
 def main() -> None:

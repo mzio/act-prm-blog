@@ -46,8 +46,9 @@ from typing import Any
 
 import numpy as np
 
-from ..environments.arc_agi3 import ArcAgi3Env
-from ..llm_handlers.types import ActionFromLLM
+from ...llm_handlers.types import ActionFromLLM
+from .context import get_thought_parts
+from .env import ArcAgi3Env
 
 # The v10 env settings (show-dont-tell-arc notebook 3.3), with no narration: the human logs hold
 # actions only, and Act-PRM supplies the thoughts
@@ -353,8 +354,6 @@ def get_state_messages(trace: HumanTrace, t: int, thoughts: list[str] | None = N
         else:
             messages.append({"role": "user", "content": parts})
         if i < t:
-            from .policy import get_thought_parts
-
             parts = get_thought_parts(thoughts[i], thought_style) if thoughts is not None and i < len(thoughts) else []
             messages.append({"role": "assistant", "content": parts, "tool_calls": [get_tool_call(trace.actions[i], i)]})
     for index in image_indices[:max(0, len(image_indices) - keep_images)]:

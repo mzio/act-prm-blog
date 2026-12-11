@@ -1,22 +1,57 @@
 """
-Chat context and policy for one episode
+The policy's context for an ARC-AGI-3 episode, and how thoughts appear in it
 
-We keep an episode as chat messages: the environment's observations and the model's replies.
-For each step, we:
-1. Render the messages with the LLM, and sample a reply (`ChatPolicy.act`)
-2. Add the reply, then the environment's next observation (`ChatPolicy.observe`)
-3. Drop old images, old text grids and reply thinking (`keep_images`, `keep_text_grids`,
-   `keep_thinking`)
+We keep an episode as chat messages: the environment's observations and the model's replies
+(`ChatContext`, from show-dont-tell-arc's `strl.generator.chat_context`). Each step adds the reply,
+then the environment's next observation, and drops old images, old text grids and reply thinking
+(`keep_images`, `keep_text_grids`, `keep_thinking`). Old observations keep their text: the model
+still reads what happened at every step.
 
-Old observations keep their text: the model still reads what happened at every step.
+A thought before an action takes one of three forms (`THOUGHT_STYLES`, `get_thought_parts`):
+- "tagged": a text message, `<thought>\\n{z}\\n</thought>`
+- "commentary": a text message holding the thought alone (narration before the tool call)
+- "thinking": a thinking message, Inkling's native chain of thought
 """
 
 import json
 from collections.abc import Callable
 from typing import Any
 
-from .policy_text import with_policy_only_text
-from ..llm_handlers.types import ActionFromLLM
+THOUGHT_BOS, THOUGHT_EOS = "<thought>", "</thought>"
+THOUGHT_STYLES = ("tagged", "commentary", "thinking")
+# Asked for a thought, the native thinking first restates the request ("We need to write the
+# thought...", 33 of 36 base-model samples), often quoting the action it was given. An in-character
+# opening keeps it a player's thought (0 of 12 restated or quoted the action) that ends in ~90 tokens
+THINKING_LEAD = "Looking at the latest frame,"
+
+
+def get_thought_parts(thought: str, thought_style: str = "tagged") -> list[dict[str, Any]]:
+    """
+    Return a thought as an assistant message's content parts, in a thought style.
+    """
+    if thought_style == "thinking":
+        return [{"type": "thinking", "thinking": thought}]
+    text = f"{THOUGHT_BOS}\n{thought}\n{THOUGHT_EOS}" if thought_style == "tagged" else thought
+    return [{"type": "text", "text": text}]
+
+
+def with_policy_only_text(text: str, state: Any) -> str:
+    """
+    Replace placeholders in a message with the environment's policy-only text.
+
+    arc_agi3 with `record_frames: false` stores a placeholder where each frame goes. Only the
+    prompt we send to the policy gets the real frames.
+
+    Args:
+        text (str): Message text, possibly with placeholders.
+        state (Any): Environment state. We read `state.policy_only_text` if it exists.
+
+    Returns:
+        str: The text the policy sees.
+    """
+    for placeholder, policy_text in (getattr(state, "policy_only_text", None) or {}).items():
+        text = text.replace(placeholder, policy_text)
+    return text
 
 # Keep this in history in place of a reply cut off at the token limit (see `ChatContext.add_reply`)
 TRUNCATED_REPLY = "[My reply hit the token limit before I chose an action. I should think more briefly.]"
@@ -71,7 +106,7 @@ class ChatContext:
         self.keep_images = max(0, int(keep_images))
         self.keep_text_grids = None if keep_text_grids is None else max(0, int(keep_text_grids))
         if grid_remover is None:
-            from ..environments.arc_agi3.render import omit_frame_grids
+            from .render import omit_frame_grids
 
             grid_remover = omit_frame_grids
         self.grid_remover = grid_remover
@@ -226,83 +261,3 @@ class ChatContext:
                 pieces.append(f"<tool_call>{json.dumps({'name': call.function.name, 'arguments': arguments})}</tool_call>")
             exported.append({"role": message["role"], "content": "\n".join(piece for piece in pieces if piece)})
         return exported
-
-
-class ChatPolicy:
-    """
-    A policy for the rollout loop: an LLM that replies to a `ChatContext`.
-
-    Call `start` with an episode's first state, then alternate `act` and `observe`.
-
-    Example:
-        >>> policy = ChatPolicy(llm, ChatContext(keep_images=1, keep_text_grids=1))
-        >>> policy.start(state)
-        >>> actions, stats = await policy.act()
-        >>> result = env.step(parsed_actions=actions, model_response=None, current_state=state)
-        >>> policy.observe(result.state)
-
-    Attributes:
-        llm (Any): The LLM, e.g., `TinkerLLM`. It needs `sample_replies_async` and
-            `get_actions`.
-        context (ChatContext): The conversation.
-        turn_stats (list[Any]): Statistics of each call to `act`.
-        last_sample (Any): The last call's `SampledReply` (reply, tokens, logprobs, statistics).
-    """
-
-    def __init__(self, llm: Any, context: ChatContext | None = None) -> None:
-        """
-        Pair an LLM with a conversation.
-
-        Args:
-            llm (Any): The LLM.
-            context (ChatContext | None): The conversation. None uses `ChatContext()`.
-        """
-        self.llm = llm
-        self.context = context or ChatContext()
-        self.turn_stats: list[Any] = []
-        self.last_sample: Any = None
-
-    @property
-    def messages(self) -> list[dict[str, Any]]:
-        """
-        Return the conversation.
-        """
-        return self.context.messages
-
-    def export_messages(self, start: int = 0, end: int | None = None) -> list[dict[str, Any]]:
-        """
-        Serialize part of the conversation (see `ChatContext.export_messages`).
-        """
-        return self.context.export_messages(start, end)
-
-    def start(self, state: Any) -> None:
-        """
-        Start a new episode from the environment's first state.
-        """
-        self.turn_stats = []
-        self.context.start(state)
-
-    def observe(self, state: Any) -> None:
-        """
-        Add the environment's new messages to the conversation.
-        """
-        self.context.observe(state)
-
-    async def act(self) -> tuple[list[ActionFromLLM], Any]:
-        """
-        Sample the model's next reply, add it to the conversation, and parse it into actions.
-
-        Returns:
-            tuple[list[ActionFromLLM], Any]: The reply's text and tool calls as actions, and the
-            call's statistics (`TurnStats`).
-        """
-        # Use this call's own record: other policies may share the LLM concurrently
-        samples = await self.llm.sample_replies_async(
-            system_prompt=self.context.system_prompt, messages=self.context.messages, tools=self.context.tools,
-        )
-        self.last_sample = samples[0]
-        self.context.add_reply(self.last_sample.reply, truncated=self.last_sample.stats.stop_reason == "length")
-        stats = self.last_sample.stats
-        stats.turn = len(self.turn_stats)
-        self.turn_stats.append(stats)
-        return self.llm.get_actions([self.last_sample.reply]), stats

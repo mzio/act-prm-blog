@@ -27,29 +27,12 @@ from typing import Any
 
 import numpy as np
 import tinker
-from tinker_cookbook import renderers
 from tinker_cookbook.renderers import Message
 from tinker_cookbook.supervised.common import create_rightshifted_model_input_and_leftshifted_targets
 
-from ..llm_handlers.tinker import TinkerLLM
-from .human_traces import V10_EFFORT
-
-THOUGHT_BOS, THOUGHT_EOS = "<thought>", "</thought>"
-THOUGHT_STYLES = ("tagged", "commentary", "thinking")
-# Asked for a thought, the native thinking first restates the request ("We need to write the
-# thought...", 33 of 36 base-model samples), often quoting the action it was given. An in-character
-# opening keeps it a player's thought (0 of 12 restated or quoted the action) that ends in ~90 tokens
-THINKING_LEAD = "Looking at the latest frame,"
-
-
-def get_thought_parts(thought: str, thought_style: str = "tagged") -> list[dict[str, Any]]:
-    """
-    Return a thought as an assistant message's content parts, in a thought style.
-    """
-    if thought_style == "thinking":
-        return [{"type": "thinking", "thinking": thought}]
-    text = f"{THOUGHT_BOS}\n{thought}\n{THOUGHT_EOS}" if thought_style == "tagged" else thought
-    return [{"type": "text", "text": text}]
+from ...environments.arc_agi3.context import THINKING_LEAD, THOUGHT_BOS, THOUGHT_EOS, THOUGHT_STYLES, get_thought_parts
+from ...environments.arc_agi3.human_traces import V10_EFFORT, get_tool_call
+from ...llm_handlers.tinker import TinkerLLM
 
 
 def get_tool_specs(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -187,8 +170,6 @@ class ArcPolicy:
         Return whether the state's prompt plus our turn tokens equal the renderer's SFT rendering of
         the same conversation with that assistant turn.
         """
-        from .human_traces import get_tool_call
-
         prompt = self.render_state(system_prompt, tools, messages)
         turn = (self.thought_tokens(thought) if thought is not None else []) + self.action_tokens(args)
         ours = get_text_tokens(self.append(prompt, turn))
