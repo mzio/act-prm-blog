@@ -1,0 +1,21 @@
+# Act-PRM over the simple ARC-AGI-3 env (environments/act_prm/env_base_env.py,
+# environments/arc_agi3/env_simple.py).
+#
+# Each sample is one human level segment (data/arc_human_traces/levels.jsonl): `reset` replays the
+# human's earlier levels to reach the level and shows its first frame; each `step(thought=...)` plays
+# the human's next action with that thought before it. `state.messages` is the policy's context
+# (images kept for the 2 newest observations); `state.action_target` is the next action to explain.
+name: "act_prm_base_env"
+base_env_name: "arc_agi3_simple"
+base_env_kwargs:
+  traces_path: "data/arc_human_traces/levels.jsonl"
+  environments_dir: "data/arc_agi3/environment_files"
+  max_train_actions: 100       # longest train segment, in actions
+  eval_levels: 3               # eval split: one segment per (test game, level 1-3)
+  level_budget_multiplier: 2.0 # actions per episode, as a multiple of the human baseline
+  reward_exponent: 1.0
+  seed: 0
+
+thought_style: "commentary"    # commentary | tagged | thinking
+keep_images: 2
+split: "train"

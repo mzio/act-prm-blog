@@ -38,7 +38,7 @@ import tinker
 from dotenv import load_dotenv
 
 from act_prm.environments.arc_agi3.human_traces import TEST_GAMES, get_splits, load_traces
-from act_prm.generator.act_prm.arc import (ArcActPrmLLM, e_step_trace, eval_trace, names_action, play_game, sft_trace, summarize_eval,
+from act_prm.generator.act_prm.arc import (ArcActPrmLLM, e_step_env, e_step_trace, eval_trace, names_action, play_game, sft_trace, summarize_eval,
                                        uses_schema_names)
 from act_prm.trainer.trainers.tinker import get_client
 
@@ -60,6 +60,9 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--thought_style", choices=["tagged", "commentary", "thinking"], default="tagged",
                         help="A thought as a <thought> text, untagged commentary, or the native thinking")
     parser.add_argument("--max_thought_tokens", type=int, default=96)
+    parser.add_argument("--state_source", choices=["traces", "env"], default="traces",
+                        help="Where G's E-step states come from: the stored traces, or the simple ARC env "
+                             "(ArcAgi3SimpleEnv) walked by the Act-PRM env (AsyncActPrmEnvWithBaseEnv); same prompts")
     parser.add_argument("--action_note", action="store_true",
                         help="Ask for first-person commentary that names actions by their schema names")
     parser.add_argument("--datums_per_call", type=int, default=64)
@@ -154,6 +157,15 @@ def main() -> None:
     splits = get_splits(load_traces(args.traces), seed=args.seed, max_train_actions=args.max_train_actions)
     train = splits["train"]
     games = args.rollout_games or TEST_GAMES
+    act_prm_env, env_sample_ids = None, {}
+    if args.state_source == "env":
+        from act_prm.environments.act_prm import AsyncActPrmEnvWithBaseEnv
+        from act_prm.environments.arc_agi3.env_simple import ArcAgi3SimpleEnv
+
+        base_env = ArcAgi3SimpleEnv(traces_path=args.traces, max_train_actions=args.max_train_actions, seed=args.seed)
+        act_prm_env = AsyncActPrmEnvWithBaseEnv(base_env=base_env, thought_style=args.thought_style, split="train")
+        env_sample_ids = {(s["guid"], s["level"]): i for i, s in enumerate(base_env.datasets["train"])}
+        assert len(env_sample_ids) == len(train) and all((t.guid, t.level) in env_sample_ids for t in train)
     logger.info("%d train segments (%d actions, %d games); %d test segments, %d in the eval; rollout games %s",
                 len(train), sum(len(t.actions) for t in train), len({t.game for t in train}), len(splits["test"]),
                 len(splits["eval"]), games)
@@ -185,8 +197,13 @@ def main() -> None:
             order += random.sample(range(len(train)), len(train))
         batch = [train[i] for i in order[:args.batch_size]]
         order = order[args.batch_size:]
-        fn = ((lambda t: e_step_trace(llm, t, group_size=args.group_size, max_thought_tokens=args.max_thought_tokens))
-              if args.mode == "G" else (lambda t: sft_trace(llm, t)))
+        if args.mode == "F":
+            fn = lambda t: sft_trace(llm, t)  # noqa: E731
+        elif act_prm_env is not None:  # Walk the simple env along the human's actions
+            fn = lambda t: e_step_env(llm, act_prm_env, env_sample_ids[(t.guid, t.level)], group_size=args.group_size,  # noqa: E731
+                                      max_thought_tokens=args.max_thought_tokens)
+        else:
+            fn = lambda t: e_step_trace(llm, t, group_size=args.group_size, max_thought_tokens=args.max_thought_tokens)  # noqa: E731
         with ThreadPoolExecutor(args.workers) as pool:
             records = list(pool.map(skip_on_error(fn, "the E-step" if args.mode == "G" else "the SFT datums"), batch))
         e_seconds = time.time() - start

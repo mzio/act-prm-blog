@@ -33,6 +33,25 @@ def get_env(name: str, is_async: bool = True, **kwargs: Any) -> Environment:
 
         return ArcAgi3Env(**kwargs)
 
+    if name == "arc_agi3_simple":
+        # ARC-AGI-3 levels from human playthroughs, one level per episode (v10 framing)
+        if is_async:
+            from .arc_agi3.env_simple import AsyncArcAgi3SimpleEnv
+
+            return AsyncArcAgi3SimpleEnv(**kwargs)
+        from .arc_agi3.env_simple import ArcAgi3SimpleEnv
+
+        return ArcAgi3SimpleEnv(**kwargs)
+
+    if name == "act_prm_base_env":
+        # Act-PRM over a base env, walked along its demonstrated actions: pass `base_env` (an env) or
+        # `base_env_name` and `base_env_kwargs`
+        from .act_prm import AsyncActPrmEnvWithBaseEnv
+
+        base_env = kwargs.pop("base_env", None) or get_env(
+            kwargs.pop("base_env_name"), is_async=is_async, **kwargs.pop("base_env_kwargs", {}))
+        return AsyncActPrmEnvWithBaseEnv(base_env=base_env, **kwargs)
+
     if name == "tau2bench":
         if is_async:
             from .tau2bench import AsyncTau2BenchEnv

@@ -262,9 +262,18 @@ def get_reflect_prompt(llm: ArcActPrmLLM, trace: HumanTrace, t: int, committed: 
     request, and an open thought.
     """
     messages = get_state_messages(trace, t, thoughts=committed, thought_style=llm.thought_style)
+    return get_reflect_prompt_from_messages(llm, trace.system_prompt, trace.tools, messages, trace.actions[t])
+
+
+def get_reflect_prompt_from_messages(llm: ArcActPrmLLM, system_prompt: str, tools: list[dict[str, Any]],
+                                     messages: list[dict[str, Any]], args: dict[str, Any]) -> tinker.ModelInput:
+    """
+    Return the action-first prompt for an action after a state's messages: the reflect request, then
+    an open thought.
+    """
     request = REFLECT_REQUEST_NOTE if llm.action_note else REFLECT_REQUEST
-    messages.append({"role": "user", "content": request.format(action=format_action(trace.actions[t]))})
-    prompt = llm.render_input(trace.system_prompt, trace.tools, messages)
+    messages = [*messages, {"role": "user", "content": request.format(action=format_action(args))}]
+    prompt = llm.render_input(system_prompt, tools, messages)
     return llm.append(prompt, llm.thought_prefill())
 
 
@@ -284,37 +293,69 @@ def score_actions(llm: ArcActPrmLLM, prompt: tinker.ModelInput, turns: list[list
     return likelihoods, turn_logprobs
 
 
+def e_step_action(llm: ArcActPrmLLM, system_prompt: str, tools: list[dict[str, Any]], messages: list[dict[str, Any]],
+                  args: dict[str, Any], t: int, group_size: int = 4, train_targets: str = "both",
+                  temperature: float = 1.0, max_thought_tokens: int = MAX_THOUGHT_TOKENS) -> StepRecord:
+    """
+    Run the E-step for one demonstrated action after a state's messages: sample thoughts from the
+    action-first prompt, score p(action | state, thought), and build the weighted datums.
+    """
+    reflect = get_reflect_prompt_from_messages(llm, system_prompt, tools, messages, args)
+    samples = llm.sample_thoughts(reflect, group_size, max_thought_tokens, temperature)
+    thoughts = [text for text, _, _ in samples]
+    state = llm.render_input(system_prompt, tools, messages)
+    action = llm.action_tokens(args)
+    turns = [llm.thought_tokens(z) + action for z in thoughts]
+    likelihoods, turn_logprobs = score_actions(llm, state, turns, len(action))
+    lengths = [len(tokens) for _, tokens, _ in samples]
+    rewards = [lik - LENGTH_PENALTY * min(1.0, n / max_thought_tokens) for lik, n in zip(likelihoods, lengths)]
+    weights = em_weights(rewards)
+    record = StepRecord(t=t, action=args, thoughts=thoughts, likelihoods=likelihoods, rewards=rewards,
+                        weights=weights.tolist(), best=int(np.argmax(rewards)))
+    for z_turn, lps, w in zip(turns, turn_logprobs, weights):
+        record.datums.append(get_datum(llm.append(state, z_turn), len(z_turn), lps, float(w)))
+        record.datum_kinds.append("A: thought + action | state")
+    if train_targets == "both":
+        for (_, tokens, lps), w in zip(samples, weights):
+            record.datums.append(get_datum(llm.append(reflect, tokens), len(tokens), lps, float(w)))
+            record.datum_kinds.append("B: thought | action-first prompt")
+    return record
+
+
 def e_step_trace(llm: ArcActPrmLLM, trace: HumanTrace, group_size: int = 4, thoughts_in_context: bool = True,
                  train_targets: str = "both", temperature: float = 1.0,
                  max_thought_tokens: int = MAX_THOUGHT_TOKENS) -> list[StepRecord]:
     """
-    Run the E-step over a trace, action by action (each state shows the thoughts committed so far).
+    Run the E-step over a stored trace, action by action (each state shows the thoughts committed so
+    far: each action's best thought).
     """
     records, committed = [], []
     for t, args in enumerate(trace.actions):
-        reflect = get_reflect_prompt(llm, trace, t, committed if thoughts_in_context else [])
-        samples = llm.sample_thoughts(reflect, group_size, max_thought_tokens, temperature)
-        thoughts = [text for text, _, _ in samples]
-        state = llm.render_input(trace.system_prompt, trace.tools,
-                                    get_state_messages(trace, t, thoughts=committed if thoughts_in_context else None, thought_style=llm.thought_style))
-        action = llm.action_tokens(args)
-        turns = [llm.thought_tokens(z) + action for z in thoughts]
-        likelihoods, turn_logprobs = score_actions(llm, state, turns, len(action))
-        lengths = [len(tokens) for _, tokens, _ in samples]
-        rewards = [lik - LENGTH_PENALTY * min(1.0, n / max_thought_tokens) for lik, n in zip(likelihoods, lengths)]
-        weights = em_weights(rewards)
-        best = int(np.argmax(rewards))
-        record = StepRecord(t=t, action=args, thoughts=thoughts, likelihoods=likelihoods, rewards=rewards,
-                            weights=weights.tolist(), best=best)
-        for z_turn, lps, w in zip(turns, turn_logprobs, weights):
-            record.datums.append(get_datum(llm.append(state, z_turn), len(z_turn), lps, float(w)))
-            record.datum_kinds.append("A: thought + action | state")
-        if train_targets == "both":
-            for (_, tokens, lps), w in zip(samples, weights):
-                record.datums.append(get_datum(llm.append(reflect, tokens), len(tokens), lps, float(w)))
-                record.datum_kinds.append("B: thought | action-first prompt")
-        committed.append(thoughts[best])
+        messages = get_state_messages(trace, t, thoughts=committed if thoughts_in_context else None,
+                                      thought_style=llm.thought_style)
+        record = e_step_action(llm, trace.system_prompt, trace.tools, messages, args, t, group_size, train_targets,
+                               temperature, max_thought_tokens)
+        committed.append(record.thoughts[record.best])
         records.append(record)
+    return records
+
+
+def e_step_env(llm: ArcActPrmLLM, env: Any, sample_id: int, group_size: int = 4, train_targets: str = "both",
+               temperature: float = 1.0, max_thought_tokens: int = MAX_THOUGHT_TOKENS) -> list[StepRecord]:
+    """
+    Run the E-step over a demonstration in an Act-PRM environment (`AsyncActPrmEnvWithBaseEnv`):
+    play each demonstrated action with its best thought before it, so later states show it.
+    """
+    state, records = env.reset(sample_id=sample_id), []
+    while state.action_target is not None:
+        record = e_step_action(llm, state.system_prompt, state.tools, state.messages, state.action_target,
+                               state.action_step_id, group_size, train_targets, temperature, max_thought_tokens)
+        records.append(record)
+        result = env.step(current_state=state, thought=record.thoughts[record.best],
+                          reward=record.likelihoods[record.best])
+        state = result.state
+        if result.done:
+            break
     return records
 
 
