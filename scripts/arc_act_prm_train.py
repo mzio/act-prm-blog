@@ -10,9 +10,12 @@ The data: every level the humans completed, of the train games; each level is it
 Both use the v10 context (current + previous frame images, no text grid, effort 0.3), native tool
 calls, and importance-sampling loss (ratio 1 at the start: the old logprobs come from the same weights).
 
-Every `--eval_every` steps (and at step 0), we teacher-force held-out human segments of the test
-games (levels 1-3, the median-length segment of each) and score the action tokens with no thought
-and after the checkpoint's own thought (`arc.eval_trace`). Every `--rollout_every` steps, a
+Every `--eval_every` steps (and at step 0), we teacher-force held-out human playthroughs of the test
+games (the median-length one of each, first `--eval_max_actions` actions) and score the action
+tokens with no thought, and after the turn the checkpoint writes freely from the standard generation
+prompt: its thinking and commentary, if any, before its own call (`arc.eval_env`; with
+`--state_source traces`, after a forced thought: `arc.eval_trace`). We also log how often each turn
+thinks, comments, and calls (`pattern/*`). Every `--rollout_every` steps, a
 background thread plays `--rollout_games` (default: the test games), one try per level, levels in
 order until one fails.
 
@@ -115,7 +118,7 @@ def run_eval_env(llm: ArcActPrmLLM, eval_env_: Any, eval_ids: list[int], step: i
 
     def score(i: int) -> list[dict[str, Any]]:
         try:
-            return eval_env(llm, eval_env_, i, max_actions=args.eval_max_actions, max_thought_tokens=args.max_thought_tokens)
+            return eval_env(llm, eval_env_, i, max_actions=args.eval_max_actions)
         except Exception as error:
             logger.warning("Skipping the eval of %s: %r", eval_env_.datasets["test"][i]["game"], error)
             return []

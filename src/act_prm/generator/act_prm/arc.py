@@ -66,7 +66,7 @@ import numpy as np
 import tinker
 
 from ...environments.arc_agi3.env_simple import ArcAgi3SimpleEnv
-from ...environments.arc_agi3.prompts import ACTION_NOTE
+from ...environments.arc_agi3.prompts import ACTION_NOTE, ACTION_NOTE_TOOLS
 from ...environments.act_prm.env_base_env import THINKING_LEAD, THOUGHT_BOS, THOUGHT_EOS, THOUGHT_STYLES, get_thought_parts
 from ...environments.arc_agi3.human_traces import V10_EFFORT, V10_KEEP_IMAGES, HumanTrace, get_state_messages
 from ...environments.arc_agi3.tools import ACTION_TOOL_DESCRIPTIONS, from_tool_call, to_tool_call
@@ -153,9 +153,9 @@ class ArcActPrmLLM(TinkerMultimodalLLM):
         thought_style (str): How a thought appears in the turn: "tagged", "commentary" or "thinking".
         thought_lead (str): The words that open every sampled thought (`THINKING_LEAD` for "thinking",
             none otherwise); they are part of the thought.
-        action_note (bool): Whether every prompt's system prompt ends with `ACTION_NOTE` (first-person
-            commentary that names actions by their tool names), and the reflect request asks for the
-            same.
+        action_note (bool): Whether every prompt's system prompt ends with the action note (first-person
+            commentary that names actions by their tool names: `ACTION_NOTE_TOOLS` with "tools",
+            `ACTION_NOTE` with "game_action"), and the reflect request asks for the same.
         action_format (str): "tools" (each game action is its own tool) or "game_action" (one tool
             for every action, as in the stored traces).
     """
@@ -176,10 +176,11 @@ class ArcActPrmLLM(TinkerMultimodalLLM):
 
     def get_messages(self, system_prompt: str, tools: list[dict[str, Any]], messages: list[dict[str, Any]]) -> list[Any]:
         """
-        Return the conversation with the system prompt (plus `ACTION_NOTE`, when on) and the tool
-        declaration in front.
+        Return the conversation with the system prompt (plus the action note, when on: the one for
+        our action format) and the tool declaration in front.
         """
-        return super().get_messages(system_prompt + (ACTION_NOTE if self.action_note else ""), tools, messages)
+        note = (ACTION_NOTE_TOOLS if self.action_format == "tools" else ACTION_NOTE) if self.action_note else ""
+        return super().get_messages(system_prompt + note, tools, messages)
 
     # ------------
     # Turn formats
@@ -569,17 +570,42 @@ def strip_thoughts(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [{**m, "content": []} if m["role"] == "assistant" else m for m in messages]
 
 
+EVAL_TURN_TOKENS = 2048  # A free turn's budget: thinking, commentary, and the tool call (as in rollouts)
+
+
+def split_free_turn(llm: ArcActPrmLLM, tokens: list[int]) -> tuple[list[int], str]:
+    """
+    Split a turn sampled from the standard generation prompt into what came before its tool call (its
+    thinking and commentary messages, as sampled) and its pattern: which of thinking, commentary, and a
+    tool call it holds, e.g. "think+comment+call", or "no_call" (it ended, or was cut off, first).
+    """
+    _, action = llm.parse_action(tokens)
+    # Read the messages' kinds from their headers: the parser returns a cut-off turn as raw text
+    pairs = set(zip(tokens, tokens[1:]))
+    kinds = [name for name, header in (("think", llm.thinking_header), ("comment", llm.assistant_header)) if tuple(header) in pairs]
+    if action is not None and llm.tool_call_header in tokens:  # The call's message opens at its header's `<|message_model|>`
+        head = max((k for k in range(tokens.index(llm.tool_call_header)) if tokens[k] == llm.assistant_header[0]), default=0)
+        return list(tokens[:head]), "+".join([*kinds, "call"])
+    body = list(tokens[:-1] if tokens and tokens[-1] == llm.assistant_end[-1] else tokens)  # No call: drop the turn's end
+    if body and body[-1] != llm.end_message:  # Cut off mid-message: close it, so the action can follow
+        body.append(llm.end_message)
+    return body, "+".join([*kinds, "no_call"])
+
+
 def eval_env(llm: ArcActPrmLLM, env: Any, sample_id: int, max_actions: int | None = None, temperature: float = 1.0,
-             max_thought_tokens: int = MAX_THOUGHT_TOKENS) -> list[dict[str, Any]]:
+             max_tokens: int = EVAL_TURN_TOKENS) -> list[dict[str, Any]]:
     """
     Score each demonstrated action of a demonstration in an Act-PRM environment with no thought, and
-    after a thought the checkpoint samples from the state (not trained on). We walk the demonstration
-    once with the checkpoint's own thoughts in context; the no-thought context is the same history
-    with the thoughts removed.
+    after the turn the checkpoint writes freely (not trained on): we sample a turn from the standard
+    generation prompt, keep what it wrote before its tool call (thinking and commentary, if any), and
+    score the human's action after that. A turn that goes straight to a call scores the action after
+    nothing. We walk the demonstration once with the checkpoint's own commentary in context (thinking
+    too, for the "thinking" style); the no-thought context is the same history with it removed.
 
     Returns:
-        list[dict[str, Any]]: Per action (up to `max_actions`): its level, `no_thought` and
-        `thought_ctx` scores, and the sampled thought.
+        list[dict[str, Any]]: Per action (up to `max_actions`): its level, `no_thought` and `free_ctx`
+        scores, the turn's pattern ("think+comment+call", ...), its commentary and thinking, and the
+        action it called (`own_action`, `own_exact`: whether it equals the human's).
     """
     state, rows = env.reset(sample_id=sample_id), []
     keep_thinking = env.thought_style == "thinking"
@@ -588,15 +614,19 @@ def eval_env(llm: ArcActPrmLLM, env: Any, sample_id: int, max_actions: int | Non
         action = llm.action_tokens(state.action_target)
         bare = llm.render_input(state.system_prompt, state.tools, strip_thoughts(messages))
         with_own = llm.render_input(state.system_prompt, state.tools, messages)
-        thought = llm.sample_thoughts(llm.append(with_own, llm.thought_prefill()), 1, max_thought_tokens, temperature)[0][0]
-        no_thought, with_thought = llm.score_targets(
-            [llm.append(bare, action), llm.append(with_own, llm.thought_tokens(thought) + action)],
-            [len(action), len(action)])
+        tokens, _ = llm.sample_input(with_own, 1, max_tokens, temperature)[0]
+        before, pattern = split_free_turn(llm, tokens)
+        commentary, own_action = llm.parse_action(tokens)
+        thinking = "".join(str(p.get("thinking", "")) for p in llm.parse_parts(tokens) if p["type"] == "thinking").strip()
+        no_thought, free = llm.score_targets([llm.append(bare, action), llm.append(with_own, before + action)],
+                                             [len(action), len(action)])
         positions = llm.choice_positions(action)
         rows.append({"level": state.episode_index, "t": state.action_step_id, "action": state.action_target,
-                     "thought": thought, "no_thought": get_scores(no_thought, positions),
-                     "thought_ctx": get_scores(with_thought, positions)})
-        result = env.step(current_state=state, thought=thought)
+                     "pattern": pattern, "thought": commentary, "thinking": thinking[:600], "own_action": own_action,
+                     "own_exact": own_action == state.action_target, "num_tokens": len(tokens),
+                     "no_thought": get_scores(no_thought, positions), "free_ctx": get_scores(free, positions)})
+        own = thinking if keep_thinking else commentary
+        result = env.step(current_state=state, thought=own if len(tokens) < max_tokens else "")  # Not a cut-off turn's raw text
         state = result.state
         if result.done:
             break
@@ -615,12 +645,20 @@ def get_scores(scored: dict[str, Any], positions: list[int]) -> dict[str, Any]:
 
 def summarize_eval(rows: list[dict[str, Any]]) -> dict[str, float]:
     """
-    Average the eval over actions, for each context.
+    Average the eval over actions, for each context the rows score; with free turns (`eval_env`), also
+    the share of each turn pattern, and how often the turn's own call equals the human's action.
     """
     out = {}
-    for ctx in ("no_thought", "thought_ctx"):
+    contexts = [ctx for ctx in ("no_thought", "thought_ctx", "free_ctx") if rows and ctx in rows[0]]
+    for ctx in contexts:
         for key in ("nll", "token_acc", "exact", "arg_nll", "arg_acc", "arg_exact"):
-            out[f"{ctx}/{key}"] = float(np.mean([float(r[ctx][key]) for r in rows])) if rows else float("nan")
+            out[f"{ctx}/{key}"] = float(np.mean([float(r[ctx][key]) for r in rows]))
+    if rows and "pattern" in rows[0]:
+        for pattern in ("think+comment+call", "think+call", "comment+call", "call"):
+            out[f"pattern/{pattern}"] = float(np.mean([r["pattern"] == pattern for r in rows]))
+        out["pattern/no_call"] = float(np.mean([r["pattern"].endswith("no_call") for r in rows]))
+        out["pattern/comments"] = float(np.mean(["comment" in r["pattern"] for r in rows]))
+        out["own_exact"] = float(np.mean([r["own_exact"] for r in rows]))
     out["num_actions"] = len(rows)
     return out
 

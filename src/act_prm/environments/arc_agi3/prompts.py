@@ -159,6 +159,15 @@ ACTION_NOTE = (
     "row, so I'll call ACTION1 again to bring it to the red circle\", or \"I'll try ACTION6 at "
     "(12, 40) to see whether the gray cell there responds\"."
 )
+# The same note for the per-action tools (`TASK_PROMPT_TEMPLATE_TOOLS`): each action is its own tool
+ACTION_NOTE_TOOLS = (
+    "\n\n## Commentary and actions\n\n"
+    "Before each action, write a short commentary in the first person. The commentary itself cannot "
+    "act: describing a click or a key press does nothing. The only way to act is to call one of the "
+    "declared action tools. So refer to actions by their tool names, not as clicks or key presses: for "
+    "example, \"ACTION1 moved the blue square up one row, so I'll call ACTION1 again to bring it to "
+    "the red circle\", or \"I'll try ACTION6 at (12, 40) to see whether the gray cell there responds\"."
+)
 
 # Store this in place of the frames when `record_frames` is off. The policy's prompt gets the real
 # frames in its place (`ArcAgi3State.policy_only_text`).
