@@ -312,6 +312,42 @@ def load_traces(path: str) -> list[HumanTrace]:
         return [HumanTrace.from_dict(json.loads(line)) for line in file]
 
 
+def load_playthroughs(path: str, max_actions: int | None = None) -> list[dict[str, Any]]:
+    """
+    Return the human playthroughs as demonstrations for `AsyncActPrmEnvWithBaseEnv`: each recording's
+    levels from level 1, up to its first level that did not replay exactly.
+
+    Each demonstration is {"start": the game name (its level-1 sample in the base env), "session_id":
+    the recording's id, "episodes": each level's `game_action` arguments, "game", "guid"}.
+
+    Args:
+        path (str): The replayed level segments (`save_traces`).
+        max_actions (int | None): Keep a playthrough's first levels while their actions add up to at
+            most this many (a playthrough whose level 1 is longer is dropped). None: every level.
+    """
+    levels: dict[tuple[str, str], dict[int, tuple[bool, list[dict[str, Any]]]]] = {}
+    with open(path) as file:
+        for line in file:
+            data = json.loads(line)
+            data["observations"] = []  # Not needed (the base env replays them), and most of the file
+            trace = HumanTrace.from_dict(data)
+            levels.setdefault((trace.game, trace.guid), {})[trace.level] = (is_valid(trace), trace.actions)
+    playthroughs = []
+    for (game, guid), by_level in sorted(levels.items()):
+        episodes, total = [], 0
+        for level in range(len(by_level)):
+            if level not in by_level or not by_level[level][0]:
+                break
+            actions = by_level[level][1]
+            if max_actions is not None and total + len(actions) > max_actions:
+                break
+            episodes.append(actions)
+            total += len(actions)
+        if episodes:
+            playthroughs.append({"start": game, "session_id": guid, "episodes": episodes, "game": game, "guid": guid})
+    return playthroughs
+
+
 # -------------------------------
 # The policy's context at a step
 # -------------------------------

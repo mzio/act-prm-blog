@@ -61,8 +61,11 @@ def get_args() -> argparse.Namespace:
                         help="A thought as a <thought> text, untagged commentary, or the native thinking")
     parser.add_argument("--max_thought_tokens", type=int, default=96)
     parser.add_argument("--state_source", choices=["traces", "env"], default="traces",
-                        help="Where G's E-step states come from: the stored traces, or the simple ARC env "
-                             "(ArcAgi3SimpleEnv) walked by the Act-PRM env (AsyncActPrmEnvWithBaseEnv); same prompts")
+                        help="G's samples: level segments from the stored traces, or whole human playthroughs walked "
+                             "level by level through the simple ARC env (AsyncActPrmEnvWithBaseEnv over ArcAgi3SimpleEnv)")
+    parser.add_argument("--env_config", default="configs/environments/act_prm/arc_agi3_simple.yaml")
+    parser.add_argument("--max_demo_actions", type=int, default=200,
+                        help="With --state_source env: cut each playthrough at a level boundary to at most this many actions")
     parser.add_argument("--action_note", action="store_true",
                         help="Ask for first-person commentary that names actions by their schema names")
     parser.add_argument("--datums_per_call", type=int, default=64)
@@ -157,16 +160,21 @@ def main() -> None:
     splits = get_splits(load_traces(args.traces), seed=args.seed, max_train_actions=args.max_train_actions)
     train = splits["train"]
     games = args.rollout_games or TEST_GAMES
-    act_prm_env, env_sample_ids = None, {}
-    if args.state_source == "env":
-        from act_prm.environments.act_prm import AsyncActPrmEnvWithBaseEnv
-        from act_prm.environments.arc_agi3.env_simple import ArcAgi3SimpleEnv
+    act_prm_env = None
+    if args.state_source == "env":  # Samples are whole human playthroughs, walked level by level
+        from types import SimpleNamespace
 
-        base_env = ArcAgi3SimpleEnv(traces_path=args.traces, max_train_actions=args.max_train_actions, seed=args.seed)
-        act_prm_env = AsyncActPrmEnvWithBaseEnv(base_env=base_env, thought_style=args.thought_style, split="train")
-        env_sample_ids = {(s["guid"], s["level"]): i for i, s in enumerate(base_env.datasets["train"])}
-        assert len(env_sample_ids) == len(train) and all((t.guid, t.level) in env_sample_ids for t in train)
-    logger.info("%d train segments (%d actions, %d games); %d test segments, %d in the eval; rollout games %s",
+        from omegaconf import OmegaConf
+
+        from act_prm.environments import load_env
+
+        env_cfg = OmegaConf.load(args.env_config)
+        env_cfg.thought_style = args.thought_style
+        env_cfg.demonstrations.max_actions = args.max_demo_actions
+        act_prm_env = load_env(**env_cfg)
+        train = [SimpleNamespace(game=d["game"], guid=d["guid"], level=0, index=i, actions=[a for e in d["episodes"] for a in e])
+                 for i, d in enumerate(act_prm_env.datasets["train"])]
+    logger.info("%d train samples (%d actions, %d games); %d test segments, %d in the eval; rollout games %s",
                 len(train), sum(len(t.actions) for t in train), len({t.game for t in train}), len(splits["test"]),
                 len(splits["eval"]), games)
 
@@ -199,8 +207,8 @@ def main() -> None:
         order = order[args.batch_size:]
         if args.mode == "F":
             fn = lambda t: sft_trace(llm, t)  # noqa: E731
-        elif act_prm_env is not None:  # Walk the simple env along the human's actions
-            fn = lambda t: e_step_env(llm, act_prm_env, env_sample_ids[(t.guid, t.level)], group_size=args.group_size,  # noqa: E731
+        elif act_prm_env is not None:  # Walk the simple env along a human playthrough
+            fn = lambda t: e_step_env(llm, act_prm_env, t.index, group_size=args.group_size,  # noqa: E731
                                       max_thought_tokens=args.max_thought_tokens)
         else:
             fn = lambda t: e_step_trace(llm, t, group_size=args.group_size, max_thought_tokens=args.max_thought_tokens)  # noqa: E731
@@ -239,7 +247,8 @@ def main() -> None:
             for trace, recs in zip(batch, records):
                 for r in recs:
                     append_jsonl(os.path.join(out_dir, "generations.jsonl"), {
-                        "step": step + 1, "game": trace.game, "level": trace.level, "guid": trace.guid, "t": r.t, "action": r.action,
+                        "step": step + 1, "game": trace.game, "level": trace.level if r.level is None else r.level,
+                        "guid": trace.guid, "t": r.t, "action": r.action,
                         "thoughts": r.thoughts, "likelihoods": r.likelihoods, "rewards": r.rewards,
                         "weights": r.weights, "best": r.best})
         else:

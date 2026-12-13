@@ -1,10 +1,10 @@
 """
-Check that `ArcAgi3SimpleEnv` reproduces the stored human traces: replay each sampled level segment
-through the simple env and compare every observation's text and image with the trace's (which
-`ArcAgi3Env` with the v10 settings produced).
+Check that the Act-PRM env over `ArcAgi3SimpleEnv` reproduces the stored human traces: walk sampled
+playthroughs level by level (each level a chained episode of the base env's game session), and compare
+every observation's text and image with the trace's (which `ArcAgi3Env` with the v10 settings produced).
 
 Usage:
-    python scripts/check_arc_env_simple.py --num_per_split 20
+    python scripts/check_arc_env_simple.py --num_per_split 30
 """
 
 import argparse
@@ -12,8 +12,9 @@ import json
 import random
 import time
 
-from act_prm.environments.arc_agi3.env_simple import ArcAgi3SimpleEnv
-from act_prm.llm_handlers.types import ActionFromLLM
+from omegaconf import OmegaConf
+
+from act_prm.environments import load_env
 
 
 def get_text(message: dict) -> str:
@@ -22,49 +23,49 @@ def get_text(message: dict) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--traces", default="data/arc_human_traces/levels.jsonl")
-    parser.add_argument("--num_per_split", type=int, default=20)
+    parser.add_argument("--config", default="configs/environments/act_prm/arc_agi3_simple.yaml")
+    parser.add_argument("--num_per_split", type=int, default=30)
+    parser.add_argument("--max_actions", type=int, default=None, help="Override the playthrough cut (None: whole playthroughs)")
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
 
-    env = ArcAgi3SimpleEnv(traces_path=args.traces)
-    wanted: dict[tuple[str, int], tuple[str, int]] = {}
-    rng = random.Random(args.seed)
-    for split in ("train", "test"):
-        for index in rng.sample(range(len(env.datasets[split])), min(args.num_per_split, len(env.datasets[split]))):
-            sample = env.datasets[split][index]
-            wanted[(sample["guid"], sample["level"])] = (split, index)
-
-    checked, failures, start = 0, [], time.time()
-    with open(args.traces) as file:
+    cfg = OmegaConf.load(args.config)
+    cfg.demonstrations.max_actions = args.max_actions
+    env = load_env(**cfg)
+    with open(cfg.demonstrations.path) as file:  # The stored observations, by (recording, level)
+        stored = {}
         for line in file:
             trace = json.loads(line)
-            key = (trace["guid"], trace["level"])
-            if key not in wanted:
-                continue
-            env.split, index = wanted[key]
-            state = env.reset(sample_id=index)
-            observations = [(get_text(state.new_messages[-1]), state.observation_images[-1])]
-            for t, action in enumerate(trace["actions"]):
-                call = ActionFromLLM(role="assistant", type="function_call", name="game_action", arguments=action, call_id=f"call_{t}")
-                result = env.step(parsed_actions=[call], current_state=state)
-                state = result.state
-                observations.append((get_text(state.new_messages[-1]), (state.observation_images or [None])[-1]))
-            expected = [(o["text"], o["image"]) for o in trace["observations"]]
-            bad = [i for i, (a, b) in enumerate(zip(observations, expected)) if a != b]
-            if len(observations) != len(expected):
-                bad.append(f"length {len(observations)} vs {len(expected)}")
-            if not (result.done and result.reward > 0):
-                bad.append("not solved")
-            checked += 1
-            if bad:
-                i = next((b for b in bad if isinstance(b, int)), None)
-                failures.append({"game": trace["game"], "level": trace["level"], "guid": trace["guid"][:8], "bad": bad[:5],
-                                 "ours": observations[i][0][:300] if i is not None else None,
-                                 "trace": expected[i][0][:300] if i is not None else None})
-    print(f"checked {checked} segments in {time.time() - start:.0f} s; {len(failures)} differ")
+            stored[(trace["guid"], trace["level"])] = [(o["text"], o["image"]) for o in trace["observations"]]
+
+    rng, start = random.Random(args.seed), time.time()
+    checked_levels, checked_steps, failures = 0, 0, []
+    for split in ("train", "test"):
+        env.split = split
+        for demo_id in rng.sample(range(len(env.datasets[split])), min(args.num_per_split, len(env.datasets[split]))):
+            demo = env.datasets[split][demo_id]
+            state, observed, done = env.reset(sample_id=demo_id), {}, False
+            while not done:
+                level = state.episode_index
+                if state.action_step_id == 0:  # The level's first observation (its task prompt)
+                    observed[level] = [(get_text(state.new_messages[-1]), state.base_env_state.observation_images[-1])]
+                result = env.step(current_state=state, thought="")
+                base_state = result.base_result.state  # The base env's reply to this action (a level's outcome included)
+                observed[level].append((get_text(base_state.new_messages[-1]), (base_state.observation_images or [None])[-1]))
+                state, done = result.state, result.done
+                checked_steps += 1
+            for level, obs in observed.items():
+                expected = stored[(demo["guid"], level)]
+                bad = [i for i, (a, b) in enumerate(zip(obs, expected)) if a != b]
+                if len(obs) != len(expected):
+                    bad.append(f"length {len(obs)} vs {len(expected)}")
+                checked_levels += 1
+                if bad:
+                    failures.append({"game": demo["game"], "level": level + 1, "guid": demo["guid"][:8], "bad": bad[:5]})
+    print(f"checked {checked_levels} levels ({checked_steps} actions) of {2 * args.num_per_split} playthroughs "
+          f"in {time.time() - start:.0f} s; {len(failures)} levels differ")
     for failure in failures[:5]:
-        print(json.dumps(failure, indent=1))
+        print(json.dumps(failure))
 
 
 if __name__ == "__main__":

@@ -252,6 +252,7 @@ class StepRecord:
     weights: list[float]
     best: int
     no_thought_likelihood: float | None = None
+    level: int | None = None  # the level (0-indexed), for a demonstration that spans several
     datums: list[tinker.Datum] = field(default_factory=list, repr=False)
     datum_kinds: list[str] = field(default_factory=list)
 
@@ -343,13 +344,15 @@ def e_step_trace(llm: ArcActPrmLLM, trace: HumanTrace, group_size: int = 4, thou
 def e_step_env(llm: ArcActPrmLLM, env: Any, sample_id: int, group_size: int = 4, train_targets: str = "both",
                temperature: float = 1.0, max_thought_tokens: int = MAX_THOUGHT_TOKENS) -> list[StepRecord]:
     """
-    Run the E-step over a demonstration in an Act-PRM environment (`AsyncActPrmEnvWithBaseEnv`):
-    play each demonstrated action with its best thought before it, so later states show it.
+    Run the E-step over a demonstration in an Act-PRM environment (`AsyncActPrmEnvWithBaseEnv`), e.g.,
+    a human playthrough, level by level: play each demonstrated action with its best thought before
+    it, so the level's later states show it. Each level starts with a fresh context.
     """
     state, records = env.reset(sample_id=sample_id), []
     while state.action_target is not None:
         record = e_step_action(llm, state.system_prompt, state.tools, state.messages, state.action_target,
                                state.action_step_id, group_size, train_targets, temperature, max_thought_tokens)
+        record.level = state.episode_index
         records.append(record)
         result = env.step(current_state=state, thought=record.thoughts[record.best],
                           reward=record.likelihoods[record.best])

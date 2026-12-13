@@ -1,20 +1,29 @@
 # Act-PRM over the simple ARC-AGI-3 env (environments/act_prm/env_base_env.py,
-# environments/arc_agi3/env_simple.py).
+# environments/arc_agi3/env_simple.py), walked along human playthroughs.
 #
-# Each sample is one human level segment (data/arc_human_traces/levels.jsonl): `reset` replays the
-# human's earlier levels to reach the level and shows its first frame; each `step(thought=...)` plays
-# the human's next action with that thought before it. `state.messages` is the policy's context
-# (images kept for the 2 newest observations); `state.action_target` is the next action to explain.
+# Each sample is one human playthrough (data/arc_human_traces/levels.jsonl): `reset` starts its game
+# at level 1; each `step(thought=...)` plays the human's next action with that thought before it.
+# When the human completes a level, the base env's episode ends and we follow its `next_sample_id`
+# into the next level of the same game session, with a fresh context (the level's own task prompt).
+# `state.messages` is the policy's context (images kept for the 2 newest observations);
+# `state.action_target` is the next action to explain; `state.action_trajectory` is this level's.
 name: "act_prm_base_env"
 base_env_name: "arc_agi3_simple"
 base_env_kwargs:
-  traces_path: "data/arc_human_traces/levels.jsonl"
   environments_dir: "data/arc_agi3/environment_files"
-  max_train_actions: 100       # longest train segment, in actions
-  eval_levels: 3               # eval split: one segment per (test game, level 1-3)
-  level_budget_multiplier: 2.0 # actions per episode, as a multiple of the human baseline
+  test_games: ["ar25", "dc22", "g50t", "r11l", "sc25", "sp80", "su15", "vc33"]
+  # The human plays every level to its end: no per-try budget or RESET cap (the observations then
+  # equal the stored traces', built the same way)
+  level_budget_multiplier: 1000.0
+  max_level_actions_multiplier: null
+  max_resets_per_try: null
+  num_tries: 1
   reward_exponent: 1.0
-  seed: 0
+
+demonstrations:
+  name: "arc_human_playthroughs"
+  path: "data/arc_human_traces/levels.jsonl"
+  max_actions: 200             # cut each playthrough at a level boundary to <= 200 actions
 
 thought_style: "commentary"    # commentary | tagged | thinking
 keep_images: 2
