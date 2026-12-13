@@ -115,3 +115,97 @@ class GameActionTool(BaseTool):
                 "required": ["action"],
             },
         }
+
+
+# -----------------------
+# One tool per game action
+# -----------------------
+# Each action is its own tool (`ArcAgi3SimpleEnv`): RESET and ACTION1-7 take no arguments, and ACTION6
+# (a click) takes x and y. A state declares only the actions available then. The descriptions are the
+# official docs' words (docs.arcprize.org/actions); semantics vary by game.
+ACTION_TOOL_DESCRIPTIONS = {
+    "RESET": "Restarts the current level from its beginning (only after you have acted on it)",
+    "ACTION1": "Simple action - varies by game (semantically mapped to UP)",
+    "ACTION2": "Simple action - varies by game (semantically mapped to DOWN)",
+    "ACTION3": "Simple action - varies by game (semantically mapped to LEFT)",
+    "ACTION4": "Simple action - varies by game (semantically mapped to RIGHT)",
+    "ACTION5": "Simple action - varies by game (e.g., interact, select, rotate, attach/detach, execute, etc.)",
+    "ACTION6": "Complex action requiring x,y coordinates (0-63 range); a mouse click at (x, y)",
+    "ACTION7": "Simple undo action",
+}
+
+
+class SimpleActionTool(BaseTool):
+    """
+    One game action with no arguments (RESET, ACTION1-5, ACTION7). The environment plays the call in
+    `step`; `__call__` does nothing.
+    """
+
+    def __init__(self, name: str = "RESET", **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        if name not in ACTION_TOOL_DESCRIPTIONS:
+            raise ValueError(f"Invalid action name: {name}. Must be one of: {list(ACTION_TOOL_DESCRIPTIONS)}.")
+        self.name = name
+
+    def __call__(self, **kwargs: Any) -> str:  # pragma: no cover - env.step handles the call
+        return f"[{self.name} handled by the environment]"
+
+    def get_tool_desc(self) -> dict[str, Any]:
+        """
+        Return the tool description for function calling.
+        """
+        return {
+            "type": "function",
+            "name": self.name,
+            "description": ACTION_TOOL_DESCRIPTIONS[self.name],
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        }
+
+
+class ClickActionTool(SimpleActionTool):
+    """
+    Click on a cell of the game (ACTION6).
+    """
+
+    def __init__(self, name: str = "ACTION6", **kwargs: Any) -> None:
+        super().__init__(name=name, **kwargs)
+
+    def get_tool_desc(self) -> dict[str, Any]:
+        """
+        Return the tool description for function calling.
+        """
+        return {
+            "type": "function",
+            "name": self.name,
+            "description": ACTION_TOOL_DESCRIPTIONS[self.name],
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x": {"type": "integer", "description": "Column to click, 0-63 (0 is the leftmost column)."},
+                    "y": {"type": "integer", "description": "Row to click, 0-63 (0 is the topmost row)."},
+                },
+                "required": ["x", "y"],
+            },
+        }
+
+
+def get_action_tool(name: str) -> SimpleActionTool:
+    """
+    Return the tool for one game action.
+    """
+    return ClickActionTool(name) if name == "ACTION6" else SimpleActionTool(name)
+
+
+def to_tool_call(action: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """
+    Return an action ({"action": "ACTION6", "x": 31, "y": 60}) as a tool call: its tool's name and
+    arguments ("ACTION6", {"x": 31, "y": 60}).
+    """
+    return action["action"], {k: v for k, v in action.items() if k != "action"}
+
+
+def from_tool_call(name: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
+    """
+    Return a tool call as an action ({"action": name, **arguments}).
+    """
+    return {"action": str(name).strip().upper(), **(arguments or {})}

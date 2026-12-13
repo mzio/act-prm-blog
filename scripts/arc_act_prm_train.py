@@ -38,7 +38,7 @@ import tinker
 from dotenv import load_dotenv
 
 from act_prm.environments.arc_agi3.human_traces import TEST_GAMES, get_splits, load_traces
-from act_prm.generator.act_prm.arc import (ArcActPrmLLM, e_step_env, e_step_trace, eval_trace, names_action, play_game, sft_trace, summarize_eval,
+from act_prm.generator.act_prm.arc import (ArcActPrmLLM, e_step_env, e_step_trace, eval_env, eval_trace, sft_env, names_action, play_game, sft_trace, summarize_eval,
                                        uses_schema_names)
 from act_prm.trainer.trainers.tinker import get_client
 
@@ -60,9 +60,12 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--thought_style", choices=["tagged", "commentary", "thinking"], default="tagged",
                         help="A thought as a <thought> text, untagged commentary, or the native thinking")
     parser.add_argument("--max_thought_tokens", type=int, default=96)
-    parser.add_argument("--state_source", choices=["traces", "env"], default="traces",
-                        help="G's samples: level segments from the stored traces, or whole human playthroughs walked "
-                             "level by level through the simple ARC env (AsyncActPrmEnvWithBaseEnv over ArcAgi3SimpleEnv)")
+    parser.add_argument("--state_source", choices=["traces", "env"], default="env",
+                        help="Samples: whole human playthroughs walked level by level through the simple ARC env, with "
+                             "each action its own tool (env: AsyncActPrmEnvWithBaseEnv over ArcAgi3SimpleEnv), or level "
+                             "segments from the stored traces, with the older game_action tool (traces)")
+    parser.add_argument("--eval_max_actions", type=int, default=75,
+                        help="With --state_source env: most actions scored per eval playthrough (one per test game)")
     parser.add_argument("--env_config", default="configs/environments/act_prm/arc_agi3_simple.yaml")
     parser.add_argument("--max_demo_actions", type=int, default=200,
                         help="With --state_source env: cut each playthrough at a level boundary to at most this many actions")
@@ -100,6 +103,37 @@ def skip_on_error(fn: Any, what: str) -> Any:
     return wrapped
 
 
+def run_eval_env(llm: ArcActPrmLLM, eval_env_: Any, eval_ids: list[int], step: int, args: argparse.Namespace,
+                 out_dir: str) -> dict[str, float]:
+    """
+    Teacher-force the eval playthroughs (one per test game) in the Act-PRM env with the current
+    weights; log the means, overall and per level.
+    """
+    start = time.time()
+    demos = [eval_env_.datasets["test"][i] for i in eval_ids]
+
+    def score(i: int) -> list[dict[str, Any]]:
+        try:
+            return eval_env(llm, eval_env_, i, max_actions=args.eval_max_actions, max_thought_tokens=args.max_thought_tokens)
+        except Exception as error:
+            logger.warning("Skipping the eval of %s: %r", eval_env_.datasets["test"][i]["game"], error)
+            return []
+
+    with ThreadPoolExecutor(8) as pool:
+        results = list(pool.map(score, eval_ids))
+    rows = [r for rs in results for r in rs]
+    metrics: dict[str, float] = {f"test/{k}": v for k, v in summarize_eval(rows).items()}
+    for level in sorted({r["level"] for r in rows}):
+        metrics.update({f"test_L{level + 1}/{k}": v for k, v in summarize_eval([r for r in rows if r["level"] == level]).items()})
+    for demo, demo_rows in zip(demos, results):
+        append_jsonl(os.path.join(out_dir, "eval_rows.jsonl"), {"step": step, "game": demo["game"], "guid": demo["guid"],
+                                                                "rows": demo_rows})
+    metrics["eval/seconds"] = round(time.time() - start, 1)
+    append_jsonl(os.path.join(out_dir, "eval.jsonl"), {"step": step, **metrics})
+    logger.info("Step %d eval: %s", step, {k: round(v, 3) for k, v in metrics.items()})
+    return metrics
+
+
 def run_eval(llm: ArcActPrmLLM, splits: dict[str, list], step: int, args: argparse.Namespace, out_dir: str) -> dict[str, float]:
     """
     Teacher-force the held-out test-game segments with the current weights; log the means, overall
@@ -127,7 +161,7 @@ def run_rollouts(sampler_path: str, step: int, games: list[str], args: argparse.
     """
     Play each game with a saved checkpoint, one try per level (run in a background thread).
     """
-    llm = ArcActPrmLLM(args.model, thought_style=args.thought_style, action_note=args.action_note)
+    llm = ArcActPrmLLM(args.model, thought_style=args.thought_style, action_note=args.action_note, action_format="tools")
     llm.set_sampling_client(tinker.ServiceClient().create_sampling_client(model_path=sampler_path))
     llm.warm_up()
 
@@ -174,13 +208,20 @@ def main() -> None:
         act_prm_env = load_env(**env_cfg)
         train = [SimpleNamespace(game=d["game"], guid=d["guid"], level=0, index=i, actions=[a for e in d["episodes"] for a in e])
                  for i, d in enumerate(act_prm_env.datasets["train"])]
+        env_cfg.split = "test"  # The eval walks test-game playthroughs in its own Act-PRM env
+        act_prm_eval_env = load_env(**env_cfg)
+        eval_ids = []  # One playthrough per test game: the one of median length
+        for game in sorted({d["game"] for d in act_prm_eval_env.datasets["test"]}):
+            ids = sorted((sum(map(len, d["episodes"])), i) for i, d in enumerate(act_prm_eval_env.datasets["test"]) if d["game"] == game)
+            eval_ids.append(ids[len(ids) // 2][1])
     logger.info("%d train samples (%d actions, %d games); %d test segments, %d in the eval; rollout games %s",
                 len(train), sum(len(t.actions) for t in train), len({t.game for t in train}), len(splits["test"]),
                 len(splits["eval"]), games)
 
     service_client = tinker.ServiceClient()
     training_client = service_client.create_lora_training_client(base_model=args.model, rank=args.lora_rank)
-    llm = ArcActPrmLLM(args.model, thought_style=args.thought_style, action_note=args.action_note)
+    llm = ArcActPrmLLM(args.model, thought_style=args.thought_style, action_note=args.action_note,
+                       action_format="tools" if act_prm_env is not None else "game_action")
     llm.set_sampling_client(get_client(training_client.save_weights_and_get_sampling_client()))
     logger.info("Sampler ready after %.0f s", llm.warm_up())
     threads: list[threading.Thread] = []
@@ -188,7 +229,10 @@ def main() -> None:
     order: list[int] = []
     for step in range(args.num_batches + 1):
         if step % args.eval_every == 0:
-            run_eval(llm, splits, step, args, out_dir)
+            if act_prm_env is not None:
+                run_eval_env(llm, act_prm_eval_env, eval_ids, step, args, out_dir)
+            else:
+                run_eval(llm, splits, step, args, out_dir)
         if step % args.save_every == 0 or step == args.num_batches:
             path = training_client.save_weights_for_sampler(name=f"{args.name}_step_{step:04d}").result().path
             append_jsonl(os.path.join(out_dir, "checkpoints.jsonl"), {"step": step, "sampler_path": path})
@@ -205,7 +249,9 @@ def main() -> None:
             order += random.sample(range(len(train)), len(train))
         batch = [train[i] for i in order[:args.batch_size]]
         order = order[args.batch_size:]
-        if args.mode == "F":
+        if args.mode == "F" and act_prm_env is not None:
+            fn = lambda t: sft_env(llm, act_prm_env, t.index)  # noqa: E731
+        elif args.mode == "F":
             fn = lambda t: sft_trace(llm, t)  # noqa: E731
         elif act_prm_env is not None:  # Walk the simple env along a human playthrough
             fn = lambda t: e_step_env(llm, act_prm_env, t.index, group_size=args.group_size,  # noqa: E731

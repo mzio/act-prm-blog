@@ -15,8 +15,12 @@ the tool call. A thought takes one of three forms (`thought_style`):
 - "commentary": `<|message_model|><|content_text|>{z}<|end_message|>` (narration before the call)
 - "thinking": `<|message_model|><|content_thinking|>{z}<|end_message|>` (the native chain of thought;
   the renderer keeps past turns' thinking in the prompt when the messages carry it)
-An action is Inkling's native tool call, which ends the turn:
-`<|message_model|>game_action<|content_invoke_tool_json|>{"name":"game_action","args":{...}}<|end_message|><|content_model_end_sampling|>`.
+An action is Inkling's native tool call, which ends the turn (`action_format`):
+- "tools" (`ArcAgi3SimpleEnv`): each game action is its own tool, e.g.,
+  `<|message_model|>ACTION6<|content_invoke_tool_json|>{"name":"ACTION6","args":{"x":31,"y":60}}<|end_message|><|content_model_end_sampling|>`
+- "game_action" (the stored traces of `ArcAgi3Env`): one tool for every action,
+  `<|message_model|>game_action<|content_invoke_tool_json|>{"name":"game_action","args":{"action":"ACTION6","x":31,"y":60}}...`
+We keep an action as {"action": "ACTION6", "x": 31, "y": 60} in both, and convert at the edges.
 `check_turn_tokens` compares our turns with the renderer's own SFT rendering.
 
 **The E-step.** For each human action `a_t`, with state `s_t` (the v10 context before it):
@@ -37,7 +41,8 @@ The behavioral-cloning baseline (F) trains (a_t | s_t) with advantage 1: next-ac
   showing the checkpoint's own earlier thoughts; the thoughts are not trained on
 For each, the mean negative logprob per action token (`nll`), the share of action tokens that are
 the top-1 prediction (`token_acc`), and the share of actions predicted exactly (`exact`); and the same
-over the arguments only (`arg_nll`, `arg_acc`, `arg_exact`: the JSON after `"args":`). The full call
+over the tokens that choose the action only (`arg_nll`, `arg_acc`, `arg_exact`, `choice_positions`: the
+tool's name in the call's header, with "tools", and the JSON after `"args":`). The full call
 also scores the format: with no thought, the base model expects to think before acting (effort 0.3),
 so a tool call right after `<|message_model|>` costs it ~19 nats on one token. The argument metrics
 compare the choice of action alone.
@@ -63,7 +68,8 @@ import tinker
 from ...environments.arc_agi3.env_simple import ArcAgi3SimpleEnv
 from ...environments.arc_agi3.prompts import ACTION_NOTE
 from ...environments.act_prm.env_base_env import THINKING_LEAD, THOUGHT_BOS, THOUGHT_EOS, THOUGHT_STYLES, get_thought_parts
-from ...environments.arc_agi3.human_traces import V10_EFFORT, V10_KEEP_IMAGES, HumanTrace, get_state_messages, get_tool_call
+from ...environments.arc_agi3.human_traces import V10_EFFORT, V10_KEEP_IMAGES, HumanTrace, get_state_messages
+from ...environments.arc_agi3.tools import ACTION_TOOL_DESCRIPTIONS, from_tool_call, to_tool_call
 from ...llm_handlers.tinker_multimodal import TinkerMultimodalLLM, get_datum, get_text_tokens
 from ...llm_handlers.types import ActionFromLLM
 
@@ -100,7 +106,7 @@ def get_chat_message(message: dict[str, Any], tool_name: str = "game_action") ->
     images = [{"type": "image", "image": f"data:image/png;base64,{image}"} for image in message.get("images") or []]
     if message.get("type") == "function_call_output":
         return {"role": "tool", "content": get_content_parts(str(message["output"])) + images,
-                "tool_call_id": str(message["call_id"]), "name": tool_name}
+                "tool_call_id": str(message["call_id"]), "name": message.get("name") or tool_name}
     chat_message = {k: v for k, v in message.items() if k not in ("images", "type")}
     if images or isinstance(message.get("content"), str):
         chat_message["content"] = get_content_parts(message.get("content")) + images
@@ -117,7 +123,7 @@ def get_messages_from_state(state: Any, keep_images: int = 2, keep_thinking: boo
         state (Any): An env state (`prior_messages`, `model_response`, `new_messages`).
         keep_images (int): Observations that keep their images, newest first. 0 drops every image.
         keep_thinking (bool): Whether replies keep their thinking.
-        tool_name (str): The tool whose results the env returns.
+        tool_name (str): The tool name for results that do not name theirs.
 
     Returns:
         list[dict[str, Any]]: The messages, with content parts ({"type": "text" | "image" | "thinking"}).
@@ -140,24 +146,30 @@ def get_messages_from_state(state: Any, keep_images: int = 2, keep_thinking: boo
 
 class ArcActPrmLLM(TinkerMultimodalLLM):
     """
-    Inkling with the v10 framing (effort 0.3, the `game_action` tool declared natively), and the
-    turn formats of Act-PRM on ARC: a thought message, then the `game_action` call.
+    Inkling with the v10 framing (effort 0.3, actions as native tool calls), and the turn formats of
+    Act-PRM on ARC: a thought message, then the action's tool call.
 
     Attributes:
         thought_style (str): How a thought appears in the turn: "tagged", "commentary" or "thinking".
         thought_lead (str): The words that open every sampled thought (`THINKING_LEAD` for "thinking",
             none otherwise); they are part of the thought.
         action_note (bool): Whether every prompt's system prompt ends with `ACTION_NOTE` (first-person
-            commentary that names actions by their schema names), and the reflect request asks for the
+            commentary that names actions by their tool names), and the reflect request asks for the
             same.
+        action_format (str): "tools" (each game action is its own tool) or "game_action" (one tool
+            for every action, as in the stored traces).
     """
 
     def __init__(self, model: str = "thinkingmachines/Inkling-2-Mini:peft:65536:free", effort: float = V10_EFFORT,
-                 request_timeout: float = 600.0, thought_style: str = "tagged", action_note: bool = False) -> None:
+                 request_timeout: float = 600.0, thought_style: str = "tagged", action_note: bool = False,
+                 action_format: str = "tools") -> None:
         if thought_style not in THOUGHT_STYLES:
             raise ValueError(f"thought_style must be one of {THOUGHT_STYLES}, got {thought_style!r}")
+        if action_format not in ("tools", "game_action"):
+            raise ValueError(f"action_format must be 'tools' or 'game_action', got {action_format!r}")
         super().__init__(model=model, effort=effort, request_timeout=request_timeout, tool_format="native",
-                         tools=[{"name": "game_action", "parameters": {}}])
+                         tools=[{"name": name, "parameters": {}} for name in [*ACTION_TOOL_DESCRIPTIONS, "game_action"]])
+        self.action_format = action_format
         self.thought_style = thought_style
         self.thought_lead = THINKING_LEAD if thought_style == "thinking" else ""
         self.action_note = action_note
@@ -193,21 +205,57 @@ class ArcActPrmLLM(TinkerMultimodalLLM):
         opening = f"{THOUGHT_BOS}\n" if self.thought_style == "tagged" else self.thought_lead
         return self.thought_header() + (self.encode(opening) if opening else [])
 
-    def action_tokens(self, args: dict[str, Any]) -> list[int]:
+    def to_call(self, action: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         """
-        Return a `game_action` call as a native tool-call message that ends the turn.
+        Return an action ({"action": "ACTION6", "x": 31, "y": 60}) as a tool call (name, arguments), in
+        the action format.
         """
-        return self.encode_native_tool_call("game_action", args)
+        return to_tool_call(action) if self.action_format == "tools" else ("game_action", dict(action))
 
-    def arg_span(self, action: list[int]) -> tuple[int, int]:
+    def tool_call(self, action: dict[str, Any], call_id: str) -> Any:
         """
-        Return the [start, end) positions of an action's arguments within its tokens: the JSON object
-        after `"args":`, without the call's header, name, and closing tokens (which carry the format,
-        not the choice of action).
+        Return an action as an assistant message's tool call (the renderer's `ToolCall`).
+        """
+        from tinker_cookbook.renderers import ToolCall
+
+        name, arguments = self.to_call(action)
+        return ToolCall(function=ToolCall.FunctionBody(name=name, arguments=json.dumps(arguments)), id=call_id)
+
+    def action_tokens(self, action: dict[str, Any]) -> list[int]:
+        """
+        Return an action as a native tool-call message that ends the turn.
+        """
+        return self.encode_native_tool_call(*self.to_call(action))
+
+    def choice_positions(self, action: list[int]) -> list[int]:
+        """
+        Return the positions, within an action's tokens, of the tokens that choose the action: the
+        tool's name in the call's header (with "tools"), and the arguments (the JSON object after
+        `"args":`). We leave out the format: the header's opening, the JSON's fixed keys, the name's
+        copy inside the JSON (set by the header), and the closing tokens.
         """
         start = next(k for k in range(len(action) + 1) if self.decode(action[:k]).endswith('"args":'))
         end = len(action) - len(self.assistant_end) - 1  # Drop the closing "}" and the turn's end
-        return start, end
+        name = list(range(1, action.index(self.tool_call_header))) if self.action_format == "tools" else []
+        return name + list(range(start, end))
+
+    def parse_action(self, tokens: list[int]) -> tuple[str, dict[str, Any] | None]:
+        """
+        Return a sampled turn's text (thinking dropped) and its first tool call as an action (None if
+        it made no call, or the arguments are not JSON).
+        """
+        message, _ = self.renderer.parse_response(list(tokens))
+        content = message.get("content", "")
+        if isinstance(content, list):
+            content = "".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+        calls, action = message.get("tool_calls") or [], None
+        if calls:
+            try:
+                arguments = json.loads(calls[0].function.arguments or "{}")
+                action = from_tool_call(calls[0].function.name, arguments) if self.action_format == "tools" else arguments
+            except json.JSONDecodeError:
+                action = None
+        return str(content or "").strip(), action
 
     def check_turn_tokens(self, system_prompt: str, tools: list[dict[str, Any]], messages: list[dict[str, Any]],
                           args: dict[str, Any], thought: str | None) -> bool:
@@ -219,7 +267,7 @@ class ArcActPrmLLM(TinkerMultimodalLLM):
         turn = (self.thought_tokens(thought) if thought is not None else []) + self.action_tokens(args)
         ours = get_text_tokens(self.append(prompt, turn))
         reply = {"role": "assistant", "content": get_thought_parts(thought, self.thought_style) if thought is not None else "",
-                 "tool_calls": [get_tool_call(args, 999)]}
+                 "tool_calls": [self.tool_call(args, "call_999")]}
         model_input, _ = self.renderer.build_supervised_example(self.get_messages(system_prompt, tools, messages) + [reply],
                                                                 effort=self.effort)
         return ours == get_text_tokens(model_input)
@@ -256,8 +304,8 @@ REFLECT_REQUEST = (
     "last action, or that nothing did), then why this action is the next step. Refer to cells by "
     "(x, y) and colors by what you see."
 )
-# The reflect request with `action_note`: first-person commentary that names actions as the
-# `game_action` schema does (ACTION1, ACTION6 at (x, y)), not as clicks or key presses
+# The reflect request with `action_note`: first-person commentary that names actions by their tools'
+# names (ACTION1, ACTION6 at (x, y)), not as clicks or key presses
 REFLECT_REQUEST_NOTE = (
     "Your next action was:\n{action}\n\n"
     "Write the commentary you write right before taking this action, in the first person (\"I\"), as "
@@ -265,15 +313,19 @@ REFLECT_REQUEST_NOTE = (
     "your only record of them. In one to three short sentences: first note what the latest frame "
     "shows that matters (what your last action changed, or that nothing changed), then which action "
     "you will take next and why (e.g., \"I'll call ACTION1 again to ...\"). Name actions by their "
-    "schema names (e.g., ACTION1, or ACTION6 at (x, y)), not as clicks or key presses."
+    "tool names (e.g., ACTION1, or ACTION6 at (x, y)), not as clicks or key presses."
 )
 
 
-def format_action(args: dict[str, Any]) -> str:
+def format_action(args: dict[str, Any], action_format: str = "tools") -> str:
     """
-    Return a `game_action` call as text, for the reflect request.
+    Return an action as a call, for the reflect request: "ACTION6(x=31, y=60)" or "ACTION1()" with
+    "tools", 'game_action({"action": "ACTION6", ...})' with "game_action".
     """
-    return f"game_action({json.dumps(args)})"
+    if action_format == "game_action":
+        return f"game_action({json.dumps(args)})"
+    name, arguments = to_tool_call(args)
+    return f"{name}({', '.join(f'{k}={v}' for k, v in arguments.items())})"
 
 
 # The directions of the arrow-key actions (ACTION1-4), as words a thought would use
@@ -343,7 +395,7 @@ def get_reflect_prompt_from_messages(llm: ArcActPrmLLM, system_prompt: str, tool
     an open thought.
     """
     request = REFLECT_REQUEST_NOTE if llm.action_note else REFLECT_REQUEST
-    messages = [*messages, {"role": "user", "content": request.format(action=format_action(args))}]
+    messages = [*messages, {"role": "user", "content": request.format(action=format_action(args, llm.action_format))}]
     prompt = llm.render_input(system_prompt, tools, messages)
     return llm.append(prompt, llm.thought_prefill())
 
@@ -451,6 +503,33 @@ def sft_trace(llm: ArcActPrmLLM, trace: HumanTrace) -> list[StepRecord]:
     return records
 
 
+def sft_env(llm: ArcActPrmLLM, env: Any, sample_id: int) -> list[StepRecord]:
+    """
+    The actions-only baseline over a demonstration in an Act-PRM environment: one (action | state)
+    datum per demonstrated action, advantage 1, with no thoughts in context.
+    """
+    state, steps = env.reset(sample_id=sample_id), []
+    while state.action_target is not None:
+        messages = get_messages_from_state(state, keep_images=env.keep_images)
+        steps.append((state.action_step_id, state.episode_index, state.action_target,
+                      llm.render_input(state.system_prompt, state.tools, messages)))
+        result = env.step(current_state=state, thought="")
+        state = result.state
+        if result.done:
+            break
+    actions = [llm.action_tokens(action) for _, _, action, _ in steps]
+    logprobs = llm.compute_input_logprobs([llm.append(prompt, a) for (_, _, _, prompt), a in zip(steps, actions)])
+    records = []
+    for (t, level, action, prompt), tokens, lps in zip(steps, actions, logprobs):
+        tail = [float(x) for x in lps[-len(tokens):]]
+        record = StepRecord(t=t, action=action, thoughts=[], likelihoods=[], rewards=[], weights=[], best=-1,
+                            no_thought_likelihood=float(np.exp(np.mean(tail))), level=level)
+        record.datums.append(get_datum(llm.append(prompt, tokens), len(tokens), tail, 1.0))
+        record.datum_kinds.append("F: action | state")
+        records.append(record)
+    return records
+
+
 # -------------------
 # Teacher-forced eval
 # -------------------
@@ -476,18 +555,60 @@ def eval_trace(llm: ArcActPrmLLM, trace: HumanTrace, max_steps: int | None = Non
         no_thought, with_thought = llm.score_targets(
             [llm.append(bare, action), llm.append(with_own, llm.thought_tokens(thought) + action)],
             [len(action), len(action)])
-        start, end = llm.arg_span(action)
+        positions = llm.choice_positions(action)
         rows.append({"t": t, "action": trace.actions[t], "thought": thought,
-                     "no_thought": get_scores(no_thought, start, end),
-                     "thought_ctx": get_scores(with_thought, start, end)})
+                     "no_thought": get_scores(no_thought, positions),
+                     "thought_ctx": get_scores(with_thought, positions)})
     return rows
 
 
-def get_scores(scored: dict[str, Any], start: int, end: int) -> dict[str, Any]:
+def strip_thoughts(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """
-    Return an action's scores over all its tokens and over its arguments (positions [start, end)).
+    Return a context with every assistant turn's thought removed (each keeps only its tool call).
     """
-    logprobs, top1 = scored["logprobs"][start:end], scored["top1"][start:end]
+    return [{**m, "content": []} if m["role"] == "assistant" else m for m in messages]
+
+
+def eval_env(llm: ArcActPrmLLM, env: Any, sample_id: int, max_actions: int | None = None, temperature: float = 1.0,
+             max_thought_tokens: int = MAX_THOUGHT_TOKENS) -> list[dict[str, Any]]:
+    """
+    Score each demonstrated action of a demonstration in an Act-PRM environment with no thought, and
+    after a thought the checkpoint samples from the state (not trained on). We walk the demonstration
+    once with the checkpoint's own thoughts in context; the no-thought context is the same history
+    with the thoughts removed.
+
+    Returns:
+        list[dict[str, Any]]: Per action (up to `max_actions`): its level, `no_thought` and
+        `thought_ctx` scores, and the sampled thought.
+    """
+    state, rows = env.reset(sample_id=sample_id), []
+    keep_thinking = env.thought_style == "thinking"
+    while state.action_target is not None and (max_actions is None or len(rows) < max_actions):
+        messages = get_messages_from_state(state, keep_images=env.keep_images, keep_thinking=keep_thinking)
+        action = llm.action_tokens(state.action_target)
+        bare = llm.render_input(state.system_prompt, state.tools, strip_thoughts(messages))
+        with_own = llm.render_input(state.system_prompt, state.tools, messages)
+        thought = llm.sample_thoughts(llm.append(with_own, llm.thought_prefill()), 1, max_thought_tokens, temperature)[0][0]
+        no_thought, with_thought = llm.score_targets(
+            [llm.append(bare, action), llm.append(with_own, llm.thought_tokens(thought) + action)],
+            [len(action), len(action)])
+        positions = llm.choice_positions(action)
+        rows.append({"level": state.episode_index, "t": state.action_step_id, "action": state.action_target,
+                     "thought": thought, "no_thought": get_scores(no_thought, positions),
+                     "thought_ctx": get_scores(with_thought, positions)})
+        result = env.step(current_state=state, thought=thought)
+        state = result.state
+        if result.done:
+            break
+    return rows
+
+
+def get_scores(scored: dict[str, Any], positions: list[int]) -> dict[str, Any]:
+    """
+    Return an action's scores over all its tokens, and over the tokens that choose it (`positions`,
+    from `ArcActPrmLLM.choice_positions`).
+    """
+    logprobs, top1 = [scored["logprobs"][k] for k in positions], [scored["top1"][k] for k in positions]
     return {"nll": scored["nll"], "token_acc": scored["token_acc"], "exact": scored["exact"],
             "arg_nll": float(-np.mean(logprobs)), "arg_acc": float(np.mean(top1)), "arg_exact": bool(all(top1))}
 
@@ -526,8 +647,6 @@ def play_level(llm: ArcActPrmLLM, env: ArcAgi3SimpleEnv, sample_id: int, session
         dict[str, Any]: The outcome (`solved`, `actions`, `reward`, `next_sample_id`), and each turn's
         text, action and the environment's reply.
     """
-    from tinker_cookbook.renderers import ToolCall
-
     state = env.reset(sample_id=sample_id, generation_id=0, session_id=session_id)
     level, keep_thinking = state.level, llm.thought_style == "thinking"
     turns, reward, done, start = [], 0.0, False, time.time()
@@ -538,14 +657,14 @@ def play_level(llm: ArcActPrmLLM, env: ArcAgi3SimpleEnv, sample_id: int, session
             tokens, _ = llm.sample_input(prompt, 1, max_tokens, temperature)[0]
         except ValueError:  # The context is full
             break
-        text, args = llm.parse_tool_call(tokens)
+        text, args = llm.parse_action(tokens)
         parts = llm.parse_parts(tokens)
         thinking = "".join(p.get("thinking", "") for p in parts if p["type"] == "thinking")
         reply: dict[str, Any] = {"role": "assistant", "content": parts}
         if args is not None:
-            reply["tool_calls"] = [ToolCall(function=ToolCall.FunctionBody(name="game_action", arguments=json.dumps(args)),
-                                            id=f"call_{index}")]
-            call = [ActionFromLLM(role="assistant", type="function_call", name="game_action", arguments=args, call_id=f"call_{index}")]
+            name, arguments = llm.to_call(args)
+            reply["tool_calls"] = [llm.tool_call(args, f"call_{index}")]
+            call = [ActionFromLLM(role="assistant", type="function_call", name=name, arguments=arguments, call_id=f"call_{index}")]
         else:
             if len(tokens) >= max_tokens:  # Cut off before an action: keep a note, not the half-thought
                 reply["content"] = [{"type": "text", "text": TRUNCATED_REPLY}]

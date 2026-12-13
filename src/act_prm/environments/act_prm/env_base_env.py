@@ -14,8 +14,8 @@ arguments)}. When the base env ends an episode, we follow its `next_sample_id` i
 in the same session (e.g., the next level of the same game), with a fresh context: each episode
 starts with the base env's own prompt, as a rollout's would.
 
-Unlike act-prm-tinker's version, actions are native tool calls (the base env's own tool, e.g.
-arc_agi3's `game_action`), and observations may hold images. As there, a state holds the episode so
+Unlike act-prm-tinker's version, actions are native tool calls (the base env's own tools, e.g.,
+arc_agi3_simple's one tool per game action), and observations may hold images. As there, a state holds the episode so
 far as `prior_messages` + `model_response` + `new_messages` (here, the base env's), in the env's
 message format; the generator's `get_messages_from_state` turns them into the policy's context. Each
 earlier action is an assistant turn with its thought, in a thought style (`get_thought_parts`):
@@ -137,7 +137,8 @@ class AsyncActPrmEnvWithBaseEnv(Environment):
                 "thinking".
             keep_images (int): Observations that keep their images, newest first, in the policy's
                 context (for the generator's `get_messages_from_state`).
-            tool_name (str): The base env's tool for actions.
+            tool_name (str): The tool every action calls, unless the base env names each action's tool
+                (`base_env.action_to_tool_call(action) -> (name, arguments)`).
             split (str): The split to draw demonstrations from (the base env's split of the same name).
         """
         super().__init__(split=split, **kwargs)
@@ -198,14 +199,16 @@ class AsyncActPrmEnvWithBaseEnv(Environment):
             base_env_state=base_env_state,
         )
 
-    def _start_episode(self, base_sample_id: int, session_id: str, generation_id: int, batch_id: int) -> Any:
+    def _start_episode(self, base_sample_id: int, session_id: str, generation_id: int, batch_id: int,
+                       restart: bool = False) -> Any:
         """
-        Start a base env episode in the demonstration's session (a fresh context).
+        Start a base env episode in the demonstration's session (a fresh context); `restart` starts the
+        session's game over (a demonstration's first episode).
         """
         with self._lock:
             self.base_env.split = self.split
             return self.base_env.reset(sample_id=base_sample_id, generation_id=generation_id, batch_id=batch_id,
-                                       session_id=session_id)
+                                       session_id=session_id, restart=restart)
 
     def _session_id(self, demo: dict[str, Any], generation_id: int, batch_id: int) -> str:
         return f"{demo['session_id']}/{generation_id}/{batch_id}"
@@ -223,7 +226,8 @@ class AsyncActPrmEnvWithBaseEnv(Environment):
         with self._lock:
             self.base_env.split = self.split
             start = self.base_env.get_start_samples()[demo["start"]]
-        base_env_state = self._start_episode(start, self._session_id(demo, generation_id, batch_id), generation_id, batch_id)
+        base_env_state = self._start_episode(start, self._session_id(demo, generation_id, batch_id), generation_id, batch_id,
+                                             restart=True)
         return self._get_state(demonstration_id, 0, base_env_state, 0, [], 0)
 
     async def reset_async(self, **kwargs: Any) -> ActPrmBaseEnvState:
@@ -269,9 +273,13 @@ class AsyncActPrmEnvWithBaseEnv(Environment):
         demo = self.datasets[self.split][current_state.demonstration_id]
         step_id, args = current_state.action_step_id, current_state.action_target
         call_id = f"call_{step_id}"
+        # The base env names each action's tool (e.g., arc_agi3_simple: one tool per game action);
+        # otherwise every action calls `tool_name` with the action as its arguments
+        to_call = getattr(self.base_env, "action_to_tool_call", None)
+        name, arguments = to_call(args) if to_call is not None else (self.tool_name, args)
         reply = {"role": "assistant", "content": get_thought_parts(thought, self.thought_style) if thought else [],
-                 "tool_calls": [get_tool_call(self.tool_name, args, call_id)]}
-        call = ActionFromLLM(role="assistant", type="function_call", name=self.tool_name, arguments=args, call_id=call_id)
+                 "tool_calls": [get_tool_call(name, arguments, call_id)]}
+        call = ActionFromLLM(role="assistant", type="function_call", name=name, arguments=arguments, call_id=call_id)
         model_response = current_state.model_response or []
         current_messages = [*current_state.prior_messages,
                             *([model_response] if isinstance(model_response, dict) else model_response),

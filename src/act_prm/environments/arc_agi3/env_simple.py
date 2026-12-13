@@ -21,16 +21,21 @@ Unlike env.py, which keeps one session per game, we key sessions by `(game_id, s
 playthroughs of a game (e.g., one per human demonstration) can run at once. `reset` takes the
 `session_id` (default "0").
 
+Each game action is its own tool (`tools.SimpleActionTool`, `tools.ClickActionTool` for ACTION6 with
+x and y), and a state declares only the actions available then (`state.tools`, named in
+`state.available_actions`): RESET once the level has something to reset (and the try has RESETs
+left), and the game's own actions. The prompts describe no actions; the tool declaration does.
+
 A prompt is built from `prompts.py`:
 - system prompt: `SYSTEM_PROMPT` + `IMAGE_SYSTEM_SECTION` (how to read the images)
-- a level's first user message: `TASK_PROMPT_TEMPLATE` (game and level, `SYSTEM_PROMPT`,
-  `GRID_IMAGE_ONLY`, the action list from `tools.describe_actions`), ending with the first observation
+- a level's first user message: `TASK_PROMPT_TEMPLATE_TOOLS` (game and level, `SYSTEM_PROMPT`,
+  `GRID_IMAGE_ONLY`, a note that actions are tools), ending with the first observation
 - each tool result: "Action taken." (or the level's outcome, or why an action was refused), then the
   next observation
-- an observation: the state and levels line, an image placeholder, what changed since the last
-  frame, and the available actions. The frame itself rides on the message, as `"images"`: base64
+- an observation: the state and levels line, an image placeholder, and what changed since the last
+  frame. The frame itself rides on the message, as `"images"`: base64
   PNGs. Messages stay in the env's format (a tool result is {"role": "tool", "type":
-  "function_call_output", "call_id", "output", "images"}); the generator's
+  "function_call_output", "call_id", "name", "output", "images"}); the generator's
   `get_messages_from_state` turns a state's messages into chat messages for the renderer, and keeps
   the newest images
 """
@@ -52,12 +57,12 @@ from .prompts import (
     GRID_IMAGE_ONLY,
     IMAGE_DESCRIPTION,
     IMAGE_SYSTEM_SECTION,
-    NO_ACTION_REPLY,
+    NO_ACTION_TOOL_REPLY,
     SYSTEM_PROMPT,
-    TASK_PROMPT_TEMPLATE,
+    TASK_PROMPT_TEMPLATE_TOOLS,
 )
 from .render import LEVEL_SCORE_CAP, describe_diff, frame_to_png, get_level_score
-from .tools import GAME_ACTION_NAMES, GameActionTool, describe_actions
+from .tools import ACTION_TOOL_DESCRIPTIONS, from_tool_call, get_action_tool, to_tool_call
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +125,7 @@ class ArcAgi3SimpleState(EnvironmentState):
     budget: int  # actions allowed in this try
     turn_limit: int  # model turns allowed in this episode
     try_actions: int = 0  # actions played in this try
+    available_actions: list[str] = Field(default_factory=list)  # the actions declared as tools now
     last_grid: Any = Field(default=None, exclude=True, repr=False)  # the frame shown last (for the diff)
 
 
@@ -196,7 +202,6 @@ class ArcAgi3SimpleEnv(Environment):
         ))
         self.base_system_prompt = system_prompt
         self.system_prompt = system_prompt + image_section
-        self.game_tool = GameActionTool()
 
         self._arcade = self.init_arcade()
         self._game_infos = {info.game_id: info for info in self._arcade.get_environments()}
@@ -339,6 +344,21 @@ class ArcAgi3SimpleEnv(Environment):
                        or session.level_resets[level] - session.try_start_resets < self.max_resets_per_try)
         return ["RESET", *names] if session.actions_since_reset > 0 and resets_left else names
 
+    @staticmethod
+    def get_tools(available: list[str]) -> list[dict[str, Any]]:
+        """
+        Return the tool descriptions of the available actions.
+        """
+        return [get_action_tool(name).get_tool_desc() for name in available]
+
+    @staticmethod
+    def action_to_tool_call(action: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        """
+        Return an action ({"action": "ACTION6", "x": 31, "y": 60}) as a tool call (name, arguments), e.g.,
+        for `AsyncActPrmEnvWithBaseEnv` to play a demonstrated action.
+        """
+        return to_tool_call(action)
+
     def render_observation(self, session: GameSession, level: int, prev_grid: Any | None) -> tuple[str, Any, list[str]]:
         """
         Return an observation's text, the grid it shows, and its image (base64 PNG).
@@ -350,7 +370,6 @@ class ArcAgi3SimpleEnv(Environment):
             parts.append(f"(Your action produced {len(frames)} animation frames; showing the last 1.)")
         parts.append(f"Frame:\n[image 1: this frame, {self.image_scale} px per cell]")
         parts.append(f"Change since your last observation: {describe_diff(prev_grid, grid, self.max_diff_cells)}")
-        parts.append("Available actions: " + ", ".join(self.get_available_actions(session, level)))
         image = base64.b64encode(frame_to_png(grid, self.image_scale)).decode("ascii")
         return "\n\n".join(parts), grid, [image]
 
@@ -372,7 +391,7 @@ class ArcAgi3SimpleEnv(Environment):
     # Reset
     # -----
     def reset(self, sample_id: int = 0, generation_id: int = 0, try_step: int = 0, batch_id: int = 0,
-              session_id: str = "0", **kwargs: Any) -> ArcAgi3SimpleState:
+              session_id: str = "0", restart: bool = False, **kwargs: Any) -> ArcAgi3SimpleState:
         """
         Start a level's episode in its game's session.
 
@@ -382,6 +401,8 @@ class ArcAgi3SimpleEnv(Environment):
             try_step (int): The try at this level (a later try starts with a counted level RESET).
             batch_id (int): Index of the batch.
             session_id (str): Which live play of the game to continue.
+            restart (bool): Whether to start the session's game over first (e.g., to replay a
+                playthrough from level 1, even if an earlier walk of it stopped midway).
 
         Raises:
             SkipSample: If the session already solved the level, has not reached it, gave up on it, or
@@ -389,6 +410,8 @@ class ArcAgi3SimpleEnv(Environment):
             RuntimeError: If the session has an episode in progress.
         """
         game_id, level = self.datasets[self.split][self.adjust_sample_id(sample_id)]
+        if restart:
+            self._sessions.pop(f"{game_id}/{session_id}", None)
         session = self.get_session(game_id, session_id)
         if session.active:
             raise RuntimeError(f"{game_id} session {session_id!r} already has an episode in progress")
@@ -414,18 +437,19 @@ class ArcAgi3SimpleEnv(Environment):
 
         observation, grid, images = self.render_observation(session, level, prev_grid=None)
         game_name = game_id.split("-")[0]
-        prompt = TASK_PROMPT_TEMPLATE.format(
+        prompt = TASK_PROMPT_TEMPLATE_TOOLS.format(
             game_name=game_name, level_number=level + 1, num_levels=len(session.baselines),
             system_prompt=self.base_system_prompt, grid_description=GRID_IMAGE_ONLY,
-            action_list=describe_actions(), attempt_note="", observation=observation,
+            attempt_note="", observation=observation,
         )
+        available = self.get_available_actions(session, level)
         budget = self.get_budget(session, level)
         return ArcAgi3SimpleState(
             system_prompt=self.system_prompt,
             new_messages=[{"role": "user", "content": prompt, "images": images}],
             model_response=None,
             prior_messages=[],
-            tools=[self.game_tool.get_tool_desc()],
+            tools=self.get_tools(available),
             # Step-wise metadata
             sample_id=sample_id,
             generation_id=generation_id,
@@ -443,6 +467,7 @@ class ArcAgi3SimpleEnv(Environment):
             num_levels=len(session.baselines),
             budget=budget,
             turn_limit=self.max_turns or math.ceil(1.25 * (budget + 1)) + 20,
+            available_actions=available,
             last_grid=grid,
         )
 
@@ -462,7 +487,7 @@ class ArcAgi3SimpleEnv(Environment):
         """
         name = args["action"]
         available = self.get_available_actions(session, level)
-        if name not in GAME_ACTION_NAMES:
+        if name not in ACTION_TOOL_DESCRIPTIONS:
             return f"Unknown action {name!r}. Choose one of: {', '.join(available)}."
         if name == "RESET" and session.actions_since_reset == 0:
             return "RESET is not available: the level is already at its start."
@@ -535,13 +560,11 @@ class ArcAgi3SimpleEnv(Environment):
         env_messages: list[dict[str, Any]] = []
 
         calls = [a for a in parsed_actions if a.type == "function_call"]
-        game_calls = [a for a in calls if a.name == self.game_tool.name]
-        if not game_calls:  # Ask for a call; no action is played
-            other = ", ".join(sorted({a.name or "?" for a in calls}))
-            env_messages.append({"role": "user", "content": f"Unknown tool(s): {other}. {NO_ACTION_REPLY}" if calls else NO_ACTION_REPLY})
+        if not calls:  # Ask for a call; no action is played
+            env_messages.append({"role": "user", "content": NO_ACTION_TOOL_REPLY})
         else:
-            call = game_calls[0]
-            args = {**(call.arguments or {}), "action": str((call.arguments or {}).get("action", "")).strip().upper()}
+            call = calls[0]
+            args = from_tool_call(call.name or "", call.arguments)
             error = self.check_action(session, level, args)
             if error is not None:
                 output = f"Action not taken (no action was counted): {error}"
@@ -555,13 +578,13 @@ class ArcAgi3SimpleEnv(Environment):
                 else:
                     session.actions_since_reset += 1
                 done, reward, output = self.settle(session, level, try_actions, current_state.budget)
-            if len(game_calls) > 1:
-                output += f"\n\n(Only your first game_action was executed; {len(game_calls) - 1} more ignored.)"
+            if len(calls) > 1:
+                output += f"\n\n(Only your first action was played; {len(calls) - 1} more ignored.)"
             if not done:
                 observation, grid, images = self.render_observation(session, level, grid)
                 output = f"{output}\n\n{observation}"
-            env_messages.append({"role": "tool", "type": "function_call_output", "call_id": call.call_id, "output": output,
-                                 "images": images})
+            env_messages.append({"role": "tool", "type": "function_call_output", "call_id": call.call_id,
+                                 "name": call.name or "", "output": output, "images": images})
 
         timestep = current_state.timestep + 1
         if not done and timestep >= current_state.turn_limit:
@@ -575,6 +598,7 @@ class ArcAgi3SimpleEnv(Environment):
             next_sample_id, next_try_step = self.get_next_episode(
                 session, self.adjust_sample_id(current_state.sample_id), level, current_state.try_step)
 
+        available = self.get_available_actions(session, level)
         metadata = {**self.get_metrics(session, level), "reward": reward, "done": done, "truncated": truncated}
         new_state = current_state.model_copy(update={
             "new_messages": env_messages,
@@ -583,6 +607,8 @@ class ArcAgi3SimpleEnv(Environment):
             "timestep": timestep,
             "try_actions": try_actions,
             "last_grid": grid,
+            "available_actions": available,
+            "tools": self.get_tools(available),
             "metadata": metadata,
             "next_sample_id": next_sample_id,
             "next_try_step": next_try_step,

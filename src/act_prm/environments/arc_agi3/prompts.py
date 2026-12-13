@@ -81,6 +81,30 @@ for ACTION6 pass `x` and `y`.
 
 {observation}"""
 
+# The task prompt when each action is its own tool (`ArcAgi3SimpleEnv`): the declared tools describe the
+# actions, so the prompt lists none
+TASK_PROMPT_TEMPLATE_TOOLS = """# Game `{game_name}` -- level {level_number} of {num_levels}
+
+{system_prompt}
+
+Complete the current level in as FEW actions as possible. Every action counts, including RESET and actions spent on attempts that fail, so explore deliberately.
+
+## The grid
+
+{grid_description}
+
+## Actions
+
+Each action is a tool: call exactly one per turn. Only the actions available now are declared, and they can change as you play.
+
+{attempt_note}## Current observation
+
+{observation}"""
+
+NO_ACTION_TOOL_REPLY = (
+    "No action was parsed. Respond with exactly one call to one of the declared action tools."
+)
+
 BUDGET_NOTE = "You have {budget} actions for each attempt at this level.\n\n"
 
 ATTEMPTS_NOTE = (
@@ -116,11 +140,16 @@ OFFICIAL_SYSTEM_PROMPT = (
     "forward in your reply, along with the action you want to take."
 )
 OFFICIAL_ACTION_NOTE = (
-    "Take each action by calling `game_action` (one per turn); for ACTION6 pass `x` and `y`."
+    "\n\n## Commentary and actions\n\n"
+    "Before each action, write a short commentary in the first person. The commentary itself cannot "
+    "act: describing a click or a key press does nothing. The only way to act is to call one of the "
+    "declared action tools. So refer to actions by their tool names, not as clicks or key presses: for "
+    "example, \"ACTION1 moved the blue square up one row, so I'll call ACTION1 again to bring it to "
+    "the red circle\", or \"I'll try ACTION6 at (12, 40) to see whether the gray cell there responds\"."
 )
 
 # Tell the policy how to narrate (`ArcActPrmLLM(action_note=True)`): its text before a tool call is
-# first-person commentary that cannot act, and names actions as the `game_action` schema does
+# first-person commentary that cannot act, and names actions by their tools' names
 ACTION_NOTE = (
     "\n\n## Commentary and actions\n\n"
     "Before each `game_action` call, write a short commentary in the first person. The commentary "
