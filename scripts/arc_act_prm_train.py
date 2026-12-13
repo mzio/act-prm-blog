@@ -57,7 +57,7 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--num_batches", type=int, default=100)
     parser.add_argument("--batch_size", type=int, default=4, help="Human traces per step")
     parser.add_argument("--group_size", type=int, default=4, help="Thoughts per human action (G)")
-    parser.add_argument("--thought_style", choices=["tagged", "commentary", "thinking"], default="tagged",
+    parser.add_argument("--thought_style", choices=["tagged", "commentary", "thinking"], default="commentary",
                         help="A thought as a <thought> text, untagged commentary, or the native thinking")
     parser.add_argument("--max_thought_tokens", type=int, default=96)
     parser.add_argument("--state_source", choices=["traces", "env"], default="env",
@@ -69,8 +69,8 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--env_config", default="configs/environments/act_prm/arc_agi3_simple.yaml")
     parser.add_argument("--max_demo_actions", type=int, default=200,
                         help="With --state_source env: cut each playthrough at a level boundary to at most this many actions")
-    parser.add_argument("--action_note", action="store_true",
-                        help="Ask for first-person commentary that names actions by their schema names")
+    parser.add_argument("--action_note", action=argparse.BooleanOptionalAction, default=True,
+                        help="Ask for first-person commentary that names actions by their tool names (--no-action_note: off)")
     parser.add_argument("--datums_per_call", type=int, default=64)
     parser.add_argument("--eval_every", type=int, default=10)
     parser.add_argument("--eval_max_steps", type=int, default=30, help="Most actions scored per eval trace")
