@@ -62,11 +62,80 @@ import tinker
 
 from ...environments.arc_agi3.env_simple import ArcAgi3SimpleEnv
 from ...environments.arc_agi3.prompts import ACTION_NOTE
-from ...environments.arc_agi3.context import (THINKING_LEAD, THOUGHT_BOS, THOUGHT_EOS, THOUGHT_STYLES, TRUNCATED_REPLY,
-                                              get_messages_from_state, get_thought_parts)
+from ...environments.act_prm.env_base_env import THINKING_LEAD, THOUGHT_BOS, THOUGHT_EOS, THOUGHT_STYLES, get_thought_parts
 from ...environments.arc_agi3.human_traces import V10_EFFORT, V10_KEEP_IMAGES, HumanTrace, get_state_messages, get_tool_call
 from ...llm_handlers.tinker_multimodal import TinkerMultimodalLLM, get_datum, get_text_tokens
 from ...llm_handlers.types import ActionFromLLM
+
+
+# ----------------------------------
+# The policy's context from a state
+# ----------------------------------
+# As in act-prm-tinker's and critic-actor-rl's generators (`_get_messages_from_state`): a state holds
+# the episode so far in the env's message format (`prior_messages` + `model_response` +
+# `new_messages`; an observation carries its frames as "images", base64 PNGs), and we turn it into
+# chat messages for the renderer. Old observations keep their text; only the newest `keep_images`
+# keep their images, and replies drop their thinking unless `keep_thinking`.
+# Keep this in history in place of a reply cut off at the token limit: thousands of tokens of
+# half-thoughts would otherwise stay in every later prompt
+TRUNCATED_REPLY = "[My reply hit the token limit before I chose an action. I should think more briefly.]"
+
+
+def get_content_parts(content: Any) -> list[dict[str, Any]]:
+    """
+    Return a message's content as a list of content parts.
+    """
+    if content is None:
+        return []
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    return list(content)
+
+
+def get_chat_message(message: dict[str, Any], tool_name: str = "game_action") -> dict[str, Any]:
+    """
+    Return an env-format message as a chat message: a tool result as a tool message, and an
+    observation's images as image parts after its text.
+    """
+    images = [{"type": "image", "image": f"data:image/png;base64,{image}"} for image in message.get("images") or []]
+    if message.get("type") == "function_call_output":
+        return {"role": "tool", "content": get_content_parts(str(message["output"])) + images,
+                "tool_call_id": str(message["call_id"]), "name": tool_name}
+    chat_message = {k: v for k, v in message.items() if k not in ("images", "type")}
+    if images or isinstance(message.get("content"), str):
+        chat_message["content"] = get_content_parts(message.get("content")) + images
+    return chat_message
+
+
+def get_messages_from_state(state: Any, keep_images: int = 2, keep_thinking: bool = False,
+                            tool_name: str = "game_action") -> list[dict[str, Any]]:
+    """
+    Return the conversation a state shows the policy (no system prompt or tools: the LLM adds them
+    when it renders): `prior_messages + model_response + new_messages`, as chat messages.
+
+    Args:
+        state (Any): An env state (`prior_messages`, `model_response`, `new_messages`).
+        keep_images (int): Observations that keep their images, newest first. 0 drops every image.
+        keep_thinking (bool): Whether replies keep their thinking.
+        tool_name (str): The tool whose results the env returns.
+
+    Returns:
+        list[dict[str, Any]]: The messages, with content parts ({"type": "text" | "image" | "thinking"}).
+    """
+    model_response = state.model_response or []
+    if isinstance(model_response, dict):
+        model_response = [model_response]
+    raw = [*(state.prior_messages or []), *model_response, *(state.new_messages or [])]
+    messages = [get_chat_message(m, tool_name) for m in raw]
+    # Drop images from all but the newest `keep_images` observations
+    with_images = [i for i, m in enumerate(messages) if any(p.get("type") == "image" for p in get_content_parts(m.get("content")))]
+    for i in with_images[:max(0, len(with_images) - keep_images)]:
+        messages[i] = {**messages[i], "content": [p for p in messages[i]["content"] if p.get("type") != "image"]}
+    if not keep_thinking:
+        for i, m in enumerate(messages):
+            if m["role"] == "assistant" and isinstance(m.get("content"), list):
+                messages[i] = {**m, "content": [p for p in m["content"] if p.get("type") != "thinking"]}
+    return messages
 
 
 class ArcActPrmLLM(TinkerMultimodalLLM):
@@ -351,7 +420,8 @@ def e_step_env(llm: ArcActPrmLLM, env: Any, sample_id: int, group_size: int = 4,
     """
     state, records = env.reset(sample_id=sample_id), []
     while state.action_target is not None:
-        record = e_step_action(llm, state.system_prompt, state.tools, env.get_messages(state), state.action_target,
+        messages = get_messages_from_state(state, keep_images=env.keep_images, keep_thinking=env.thought_style == "thinking")
+        record = e_step_action(llm, state.system_prompt, state.tools, messages, state.action_target,
                                state.action_step_id, group_size, train_targets, temperature, max_thought_tokens)
         record.level = state.episode_index
         records.append(record)

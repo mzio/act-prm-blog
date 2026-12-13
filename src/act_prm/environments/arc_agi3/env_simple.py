@@ -30,8 +30,9 @@ A prompt is built from `prompts.py`:
 - an observation: the state and levels line, an image placeholder, what changed since the last
   frame, and the available actions. The frame itself rides on the message, as `"images"`: base64
   PNGs. Messages stay in the env's format (a tool result is {"role": "tool", "type":
-  "function_call_output", "call_id", "output", "images"}); `context.get_messages_from_state`
-  turns a state's messages into chat messages for the renderer, and keeps the newest images
+  "function_call_output", "call_id", "output", "images"}); the generator's
+  `get_messages_from_state` turns a state's messages into chat messages for the renderer, and keeps
+  the newest images
 """
 
 import base64

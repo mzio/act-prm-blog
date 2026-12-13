@@ -17,8 +17,8 @@ starts with the base env's own prompt, as a rollout's would.
 Unlike act-prm-tinker's version, actions are native tool calls (the base env's own tool, e.g.
 arc_agi3's `game_action`), and observations may hold images. As there, a state holds the episode so
 far as `prior_messages` + `model_response` + `new_messages` (here, the base env's), in the env's
-message format; `arc_agi3.context.get_messages_from_state` turns them into the policy's context. Each
-earlier action is an assistant turn with its thought, in a thought style:
+message format; the generator's `get_messages_from_state` turns them into the policy's context. Each
+earlier action is an assistant turn with its thought, in a thought style (`get_thought_parts`):
 - "commentary": the thought as the turn's text, before the tool call
 - "tagged": the same, inside <thought> tags
 - "thinking": the thought as the model's native thinking
@@ -42,11 +42,27 @@ from typing import Any
 from pydantic import ConfigDict, Field
 
 from ...llm_handlers.types import ActionFromLLM
-from ..arc_agi3.context import THOUGHT_STYLES, get_messages_from_state, get_thought_parts
 from ..base import Environment
 from ..types import EnvironmentState, EnvironmentStepResult
 
 logger = logging.getLogger(__name__)
+
+THOUGHT_BOS, THOUGHT_EOS = "<thought>", "</thought>"
+THOUGHT_STYLES = ("tagged", "commentary", "thinking")
+# Asked for a thought, the native thinking first restates the request ("We need to write the
+# thought...", 33 of 36 base-model samples), often quoting the action it was given. An in-character
+# opening keeps it a player's thought (0 of 12 restated or quoted the action) that ends in ~90 tokens
+THINKING_LEAD = "Looking at the latest frame,"
+
+
+def get_thought_parts(thought: str, thought_style: str = "tagged") -> list[dict[str, Any]]:
+    """
+    Return a thought as an assistant message's content parts, in a thought style.
+    """
+    if thought_style == "thinking":
+        return [{"type": "thinking", "thinking": thought}]
+    text = f"{THOUGHT_BOS}\n{thought}\n{THOUGHT_EOS}" if thought_style == "tagged" else thought
+    return [{"type": "text", "text": text}]
 
 # Demonstration loaders, by name: "module:function", called as function(path, max_actions)
 DEMONSTRATION_LOADERS = {
@@ -120,7 +136,7 @@ class AsyncActPrmEnvWithBaseEnv(Environment):
             thought_style (str): How a thought appears before its action: "commentary", "tagged" or
                 "thinking".
             keep_images (int): Observations that keep their images, newest first, in the policy's
-                context (`get_messages`).
+                context (for the generator's `get_messages_from_state`).
             tool_name (str): The base env's tool for actions.
             split (str): The split to draw demonstrations from (the base env's split of the same name).
         """
@@ -193,14 +209,6 @@ class AsyncActPrmEnvWithBaseEnv(Environment):
 
     def _session_id(self, demo: dict[str, Any], generation_id: int, batch_id: int) -> str:
         return f"{demo['session_id']}/{generation_id}/{batch_id}"
-
-    def get_messages(self, state: ActPrmBaseEnvState) -> list[dict[str, Any]]:
-        """
-        Return the policy's context at a state (no system prompt or tools), with this env's
-        `keep_images` and the thought style's thinking.
-        """
-        return get_messages_from_state(state, keep_images=self.keep_images,
-                                       keep_thinking=self.thought_style == "thinking", tool_name=self.tool_name)
 
     # -----
     # Reset

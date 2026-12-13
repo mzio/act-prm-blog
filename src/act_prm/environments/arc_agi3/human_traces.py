@@ -49,7 +49,7 @@ from typing import Any
 import numpy as np
 
 from ...llm_handlers.types import ActionFromLLM
-from .context import get_thought_parts
+from ..act_prm.env_base_env import get_thought_parts
 from .env import ArcAgi3Env
 
 # The v10 env settings (show-dont-tell-arc notebook 3.3), with no narration: the human logs hold
@@ -365,7 +365,7 @@ def get_state_messages(trace: HumanTrace, t: int, thoughts: list[str] | None = N
     """
     Return the conversation a policy sees before action `t` (no system prompt or tools): the task
     prompt, then each earlier action as a `game_action` call and the environment's reply. The newest
-    `keep_images` observations keep their images (`ChatContext` with `keep_images`).
+    `keep_images` observations keep their images (as `get_messages_from_state` does).
 
     Args:
         trace (HumanTrace): The trace.
