@@ -123,6 +123,7 @@ def run_rollouts(sampler_path: str, step: int, games: list[str], args: argparse.
     """
     llm = ArcActPrmLLM(args.model, thought_style=args.thought_style, action_note=args.action_note)
     llm.set_sampling_client(tinker.ServiceClient().create_sampling_client(model_path=sampler_path))
+    llm.warm_up()
 
     def play(game: str) -> dict[str, Any]:
         try:
@@ -161,6 +162,7 @@ def main() -> None:
     training_client = service_client.create_lora_training_client(base_model=args.model, rank=args.lora_rank)
     llm = ArcActPrmLLM(args.model, thought_style=args.thought_style, action_note=args.action_note)
     llm.set_sampling_client(get_client(training_client.save_weights_and_get_sampling_client()))
+    logger.info("Sampler ready after %.0f s", llm.warm_up())
     threads: list[threading.Thread] = []
 
     order: list[int] = []
@@ -201,11 +203,13 @@ def main() -> None:
             losses.append(float((getattr(output, "metrics", None) or {}).get("loss:sum", 0.0)))
         training_client.optim_step(tinker.AdamParams(learning_rate=args.learning_rate)).result()
         llm.set_sampling_client(get_client(training_client.save_weights_and_get_sampling_client()))
+        warm_seconds = llm.warm_up()  # Load the new sampler before the next E-step
 
         steps = [r for recs in records for r in recs]
         metrics: dict[str, Any] = {"step": step + 1, "traces": [f"{t.game}/L{t.level + 1}/{t.guid[:8]}" for t in batch],
                                    "actions": len(steps), "datums": len(datums), "loss_sum": float(np.sum(losses)),
-                                   "e_seconds": round(e_seconds, 1), "m_seconds": round(time.time() - start, 1)}
+                                   "e_seconds": round(e_seconds, 1), "m_seconds": round(time.time() - start - warm_seconds, 1),
+                                   "warm_seconds": round(warm_seconds, 1)}
         if args.mode == "G":
             metrics.update({
                 "likelihood_mean": float(np.mean([np.mean(r.likelihoods) for r in steps])),

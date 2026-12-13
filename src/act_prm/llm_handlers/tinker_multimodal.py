@@ -87,11 +87,13 @@ class TinkerMultimodalLLM(TinkerLLM):
     methods on `ModelInput`s. They have their own names (`sample_input`, not `sample`), as
     `TinkerLLM`'s methods take token lists.
 
-    Each Tinker request waits at most `request_timeout` seconds and is resubmitted up to
-    `max_retries` times when it fails or times out (Tinker sampling can stall for long stretches).
+    Each Tinker request is polled every `request_timeout` seconds and waited on for up to `max_wait`
+    seconds; it is resubmitted up to `max_retries` times when it fails or exceeds `max_wait` (Tinker
+    sampling can stall for long stretches, e.g., while a new sampler loads).
     """
 
     max_retries: int = 3
+    max_wait: float = 1800.0
 
     # ---------
     # Rendering
@@ -136,19 +138,46 @@ class TinkerMultimodalLLM(TinkerLLM):
             raise RuntimeError("No sampling client: call set_sampling_client first")
         return self.sampling_client
 
+    def _wait(self, future: Any) -> Any:
+        """
+        Wait for a request's result, up to `max_wait` seconds in `request_timeout` chunks. A slow
+        request stays queued rather than being resubmitted (a fresh sampler can take many minutes to
+        load), and a timeout is raised only after `max_wait`.
+        """
+        start = time.time()
+        while True:
+            try:
+                return future.result(timeout=self.request_timeout)
+            except TimeoutError:
+                waited = time.time() - start
+                if waited >= self.max_wait:
+                    raise
+                logger.warning("Tinker request still pending after %.0f s; waiting", waited)
+
     def _with_retries(self, submit: Callable[[], Any]) -> Any:
         """
-        Submit a Tinker request and wait for its result; on a failure or timeout, resubmit it, up to
+        Submit a Tinker request and wait for its result (`_wait`); on a failure, resubmit it, up to
         `max_retries` times, then raise the last error.
         """
         for attempt in range(self.max_retries + 1):
             try:
-                return submit().result(timeout=self.request_timeout)
-            except Exception as error:  # Timeouts, dropped connections, server errors
+                return self._wait(submit())
+            except Exception as error:  # Timeouts after max_wait, dropped connections, server errors
                 if attempt == self.max_retries:
                     raise
                 logger.warning("Tinker request failed (%r); retry %d of %d", error, attempt + 1, self.max_retries)
                 time.sleep(min(60, 5 * 2 ** attempt))
+
+    def warm_up(self) -> float:
+        """
+        Send one tiny sampling request and wait for it (with retries), so a freshly saved sampler is
+        loaded before the real requests arrive. Return the seconds it took.
+        """
+        start = time.time()
+        params = tinker.SamplingParams(max_tokens=1, temperature=1.0)
+        prompt = tinker.ModelInput.from_ints(self.encode("Hello"))
+        self._with_retries(lambda: self._client().sample(prompt, num_samples=1, sampling_params=params))
+        return time.time() - start
 
     def sample_input(self, model_input: tinker.ModelInput, num_samples: int = 1, max_tokens: int = 96,
                      temperature: float = 1.0, stop: list[str] | list[int] | None = None) -> list[tuple[list[int], list[float]]]:
@@ -169,7 +198,7 @@ class TinkerMultimodalLLM(TinkerLLM):
         out = []
         for model_input, future in zip(model_inputs, futures):
             try:
-                out.append(list(future.result(timeout=self.request_timeout)))
+                out.append(list(self._wait(future)))
             except Exception:  # Resubmit this one request, with retries
                 out.append(list(self._with_retries(lambda m=model_input: self._client().compute_logprobs(m))))
         return out
@@ -191,7 +220,7 @@ class TinkerMultimodalLLM(TinkerLLM):
         out = []
         for model_input, n, future in zip(model_inputs, num_targets, futures):
             try:
-                response = future.result(timeout=self.request_timeout)
+                response = self._wait(future)
             except Exception:  # Resubmit this one request, with retries
                 response = self._with_retries(lambda m=model_input, k=n: self._client().sample(
                     m, num_samples=1, sampling_params=params, include_prompt_logprobs=True, topk_prompt_logprobs=1,

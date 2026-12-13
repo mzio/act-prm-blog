@@ -190,11 +190,12 @@ REFLECT_REQUEST = (
 # `game_action` schema does (ACTION1, ACTION6 at (x, y)), not as clicks or key presses
 REFLECT_REQUEST_NOTE = (
     "Your next action was:\n{action}\n\n"
-    "Write the commentary you wrote just before this action, in the first person (\"I\"). Older "
-    "frames are hidden from you, so your commentary is your only record of them. In one to three short "
-    "sentences: first note what the latest frame showed that matters (what your last action changed, "
-    "or that nothing changed), then which action you take next and why. Name actions by their schema "
-    "names (e.g., ACTION1, or ACTION6 at (x, y)), not as clicks or key presses."
+    "Write the commentary you write right before taking this action, in the first person (\"I\"), as "
+    "a plan: the action has not happened yet. Older frames are hidden from you, so your commentary is "
+    "your only record of them. In one to three short sentences: first note what the latest frame "
+    "shows that matters (what your last action changed, or that nothing changed), then which action "
+    "you will take next and why (e.g., \"I'll call ACTION1 again to ...\"). Name actions by their "
+    "schema names (e.g., ACTION1, or ACTION6 at (x, y)), not as clicks or key presses."
 )
 
 
