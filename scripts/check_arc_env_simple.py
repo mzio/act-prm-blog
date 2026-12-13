@@ -48,10 +48,10 @@ def main() -> None:
             while not done:
                 level = state.episode_index
                 if state.action_step_id == 0:  # The level's first observation (its task prompt)
-                    observed[level] = [(get_text(state.new_messages[-1]), state.base_env_state.observation_images[-1])]
+                    observed[level] = [(get_text(state.new_messages[-1]), state.new_messages[-1]["images"][-1])]
                 result = env.step(current_state=state, thought="")
                 base_state = result.base_result.state  # The base env's reply to this action (a level's outcome included)
-                observed[level].append((get_text(base_state.new_messages[-1]), (base_state.observation_images or [None])[-1]))
+                observed[level].append((get_text(base_state.new_messages[-1]), (base_state.new_messages[-1].get("images") or [None])[-1]))
                 state, done = result.state, result.done
                 checked_steps += 1
             for level, obs in observed.items():

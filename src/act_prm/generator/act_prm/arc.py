@@ -60,10 +60,11 @@ from typing import Any
 import numpy as np
 import tinker
 
-from ...environments.arc_agi3 import ArcAgi3Env
+from ...environments.arc_agi3.env_simple import ArcAgi3SimpleEnv
 from ...environments.arc_agi3.prompts import ACTION_NOTE
-from ...environments.arc_agi3.context import THINKING_LEAD, THOUGHT_BOS, THOUGHT_EOS, THOUGHT_STYLES, ChatContext, get_thought_parts
-from ...environments.arc_agi3.human_traces import V10_EFFORT, V10_ENV, V10_KEEP_IMAGES, HumanTrace, get_state_messages, get_tool_call
+from ...environments.arc_agi3.context import (THINKING_LEAD, THOUGHT_BOS, THOUGHT_EOS, THOUGHT_STYLES, TRUNCATED_REPLY,
+                                              get_messages_from_state, get_thought_parts)
+from ...environments.arc_agi3.human_traces import V10_EFFORT, V10_KEEP_IMAGES, HumanTrace, get_state_messages, get_tool_call
 from ...llm_handlers.tinker_multimodal import TinkerMultimodalLLM, get_datum, get_text_tokens
 from ...llm_handlers.types import ActionFromLLM
 
@@ -350,7 +351,7 @@ def e_step_env(llm: ArcActPrmLLM, env: Any, sample_id: int, group_size: int = 4,
     """
     state, records = env.reset(sample_id=sample_id), []
     while state.action_target is not None:
-        record = e_step_action(llm, state.system_prompt, state.tools, state.messages, state.action_target,
+        record = e_step_action(llm, state.system_prompt, state.tools, env.get_messages(state), state.action_target,
                                state.action_step_id, group_size, train_targets, temperature, max_thought_tokens)
         record.level = state.episode_index
         records.append(record)
@@ -445,22 +446,24 @@ def run_parallel(fn: Any, items: list[Any], workers: int = 4) -> list[Any]:
 # Rollouts
 # --------
 
-def play_level(llm: ArcActPrmLLM, env: ArcAgi3Env, level: int, max_tokens: int = 2048, temperature: float = 1.0,
-               max_turns: int | None = None) -> dict[str, Any]:
+def play_level(llm: ArcActPrmLLM, env: ArcAgi3SimpleEnv, sample_id: int, session_id: str = "0", max_tokens: int = 2048,
+               temperature: float = 1.0, max_turns: int | None = None) -> dict[str, Any]:
     """
-    Play one try at a level, in an environment whose session has solved the levels before it.
+    Play one try at a level: the episode of sample `sample_id` in the game's session `session_id`
+    (whose earlier levels are solved).
 
     Returns:
-        dict[str, Any]: The outcome (`solved`, `actions`, `reward`), and each turn's text, action and
-        the environment's reply.
+        dict[str, Any]: The outcome (`solved`, `actions`, `reward`, `next_sample_id`), and each turn's
+        text, action and the environment's reply.
     """
-    state = env.reset(sample_id=level, generation_id=0)
-    context = ChatContext(keep_images=V10_KEEP_IMAGES, keep_thinking=llm.thought_style == "thinking")
-    context.start(state)
+    from tinker_cookbook.renderers import ToolCall
+
+    state = env.reset(sample_id=sample_id, generation_id=0, session_id=session_id)
+    level, keep_thinking = state.level, llm.thought_style == "thinking"
     turns, reward, done, start = [], 0.0, False, time.time()
-    limit = max_turns or int(getattr(state, "turn_limit", 0) or 200)
-    for index in range(limit):
-        prompt = llm.render_input(context.system_prompt, context.tools, context.messages)
+    for index in range(max_turns or state.turn_limit):
+        messages = get_messages_from_state(state, keep_images=V10_KEEP_IMAGES, keep_thinking=keep_thinking)
+        prompt = llm.render_input(state.system_prompt, state.tools, messages)
         try:
             tokens, _ = llm.sample_input(prompt, 1, max_tokens, temperature)[0]
         except ValueError:  # The context is full
@@ -470,18 +473,19 @@ def play_level(llm: ArcActPrmLLM, env: ArcAgi3Env, level: int, max_tokens: int =
         thinking = "".join(p.get("thinking", "") for p in parts if p["type"] == "thinking")
         reply: dict[str, Any] = {"role": "assistant", "content": parts}
         if args is not None:
-            from tinker_cookbook.renderers import ToolCall
-
             reply["tool_calls"] = [ToolCall(function=ToolCall.FunctionBody(name="game_action", arguments=json.dumps(args)),
                                             id=f"call_{index}")]
             call = [ActionFromLLM(role="assistant", type="function_call", name="game_action", arguments=args, call_id=f"call_{index}")]
         else:
+            if len(tokens) >= max_tokens:  # Cut off before an action: keep a note, not the half-thought
+                reply["content"] = [{"type": "text", "text": TRUNCATED_REPLY}]
             call = [ActionFromLLM(role="assistant", type="message", text=text)]
-        context.add_reply(reply, truncated=args is None and len(tokens) >= max_tokens)
-        result = env.step(parsed_actions=call, model_response=None, current_state=state)
+        model_response = state.model_response or []
+        current_messages = [*(state.prior_messages or []), *model_response, *state.new_messages]
+        result = env.step(parsed_actions=call, current_state=state, model_response=[reply], current_messages=current_messages)
         state, reward, done = result.state, float(result.reward), bool(result.done)
-        context.observe(state)
-        reply_text = str((state.new_messages[-1].get("output") or state.new_messages[-1].get("content")) if state.new_messages else "")
+        last = state.new_messages[-1] if state.new_messages else {}
+        reply_text = str(last.get("output") or last.get("content") or "")
         turns.append({"text": text[:600], "thinking": thinking[:600], "action": args, "num_tokens": len(tokens),
                       "env": reply_text[:200]})
         if done:
@@ -489,6 +493,7 @@ def play_level(llm: ArcActPrmLLM, env: ArcAgi3Env, level: int, max_tokens: int =
     final = turns[-1]["env"] if turns else ""
     return {
         "level": level, "solved": final.startswith(f"# LEVEL {level + 1} COMPLETE"), "reward": reward, "done": done,
+        "next_sample_id": state.next_sample_id if done else None,
         "num_turns": len(turns), "actions": sum(t["action"] is not None for t in turns),
         "text_turns": sum(bool(t["text"].strip()) for t in turns),
         "thinking_turns": sum(bool(t["thinking"].strip()) for t in turns),
@@ -500,18 +505,20 @@ def play_level(llm: ArcActPrmLLM, env: ArcAgi3Env, level: int, max_tokens: int =
 def play_game(llm: ArcActPrmLLM, game: str, max_levels: int | None = None, max_tokens: int = 2048,
               temperature: float = 1.0, env_overrides: dict[str, Any] | None = None) -> dict[str, Any]:
     """
-    Play a game's levels in order, one try each, until a level fails (or `max_levels` are solved).
+    Play a game's levels in order, one try each (the v10 rules: `ArcAgi3SimpleEnv`'s defaults), until a
+    level fails (or `max_levels` are solved). Each level is its own episode, chained in one session.
 
     Returns:
         dict[str, Any]: `levels_solved`, the summed reward, and each level's outcome (`play_level`).
     """
-    env = ArcAgi3Env(train_games=[game], **{**V10_ENV, **(env_overrides or {})})
-    num_levels = len(env._game_infos[env.datasets["train"][0][0]].baseline_actions)
+    env = ArcAgi3SimpleEnv(train_games=[game], test_games=[], **(env_overrides or {}))
+    sample_id, num_levels = env.get_start_samples()[game], len(env.datasets["train"])
     levels = []
-    for level in range(min(num_levels, max_levels or num_levels)):
-        levels.append(play_level(llm, env, level, max_tokens=max_tokens, temperature=temperature))
-        if not levels[-1]["solved"]:
+    for _ in range(min(num_levels, max_levels or num_levels)):
+        levels.append(play_level(llm, env, sample_id, max_tokens=max_tokens, temperature=temperature))
+        if not levels[-1]["solved"] or levels[-1]["next_sample_id"] is None:
             break
+        sample_id = levels[-1]["next_sample_id"]
     return {"game": game, "num_levels": num_levels, "levels_solved": sum(r["solved"] for r in levels),
             "reward": sum(r["reward"] for r in levels), "levels": levels}
 
@@ -521,5 +528,6 @@ def play_level1(llm: ArcActPrmLLM, game: str, max_tokens: int = 2048, temperatur
     """
     Play one try at a game's level 1.
     """
-    env = ArcAgi3Env(train_games=[game], **{**V10_ENV, **(env_overrides or {})})
-    return {"game": game, **play_level(llm, env, 0, max_tokens=max_tokens, temperature=temperature, max_turns=max_turns)}
+    env = ArcAgi3SimpleEnv(train_games=[game], test_games=[], **(env_overrides or {}))
+    return {"game": game, **play_level(llm, env, env.get_start_samples()[game], max_tokens=max_tokens,
+                                       temperature=temperature, max_turns=max_turns)}

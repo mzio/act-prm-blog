@@ -27,8 +27,11 @@ A prompt is built from `prompts.py`:
   `GRID_IMAGE_ONLY`, the action list from `tools.describe_actions`), ending with the first observation
 - each tool result: "Action taken." (or the level's outcome, or why an action was refused), then the
   next observation
-- an observation: the state and levels line, an image placeholder (the image rides along in
-  `state.observation_images`), what changed since the last frame, and the available actions
+- an observation: the state and levels line, an image placeholder, what changed since the last
+  frame, and the available actions. The frame itself rides on the message, as `"images"`: base64
+  PNGs. Messages stay in the env's format (a tool result is {"role": "tool", "type":
+  "function_call_output", "call_id", "output", "images"}); `context.get_messages_from_state`
+  turns a state's messages into chat messages for the renderer, and keeps the newest images
 """
 
 import base64
@@ -117,7 +120,6 @@ class ArcAgi3SimpleState(EnvironmentState):
     turn_limit: int  # model turns allowed in this episode
     try_actions: int = 0  # actions played in this try
     last_grid: Any = Field(default=None, exclude=True, repr=False)  # the frame shown last (for the diff)
-    observation_images: list[str] = Field(default_factory=list, exclude=True, repr=False)  # its base64 PNG
 
 
 class ArcAgi3SimpleStepResult(EnvironmentStepResult):
@@ -419,7 +421,7 @@ class ArcAgi3SimpleEnv(Environment):
         budget = self.get_budget(session, level)
         return ArcAgi3SimpleState(
             system_prompt=self.system_prompt,
-            new_messages=[{"role": "user", "content": prompt}],
+            new_messages=[{"role": "user", "content": prompt, "images": images}],
             model_response=None,
             prior_messages=[],
             tools=[self.game_tool.get_tool_desc()],
@@ -441,7 +443,6 @@ class ArcAgi3SimpleEnv(Environment):
             budget=budget,
             turn_limit=self.max_turns or math.ceil(1.25 * (budget + 1)) + 20,
             last_grid=grid,
-            observation_images=images,
         )
 
     # ----
@@ -558,7 +559,8 @@ class ArcAgi3SimpleEnv(Environment):
             if not done:
                 observation, grid, images = self.render_observation(session, level, grid)
                 output = f"{output}\n\n{observation}"
-            env_messages.append({"role": "tool", "type": "function_call_output", "call_id": call.call_id, "output": output})
+            env_messages.append({"role": "tool", "type": "function_call_output", "call_id": call.call_id, "output": output,
+                                 "images": images})
 
         timestep = current_state.timestep + 1
         if not done and timestep >= current_state.turn_limit:
@@ -580,7 +582,6 @@ class ArcAgi3SimpleEnv(Environment):
             "timestep": timestep,
             "try_actions": try_actions,
             "last_grid": grid,
-            "observation_images": images,
             "metadata": metadata,
             "next_sample_id": next_sample_id,
             "next_try_step": next_try_step,

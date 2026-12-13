@@ -15,9 +15,10 @@ in the same session (e.g., the next level of the same game), with a fresh contex
 starts with the base env's own prompt, as a rollout's would.
 
 Unlike act-prm-tinker's version, actions are native tool calls (the base env's own tool, e.g.
-arc_agi3's `game_action`), observations may hold images, and the state keeps the conversation as
-the policy sees it (`state.messages`, from `ChatContext`): the episode's prompt and observations,
-and each earlier action as an assistant turn with its thought, in a thought style:
+arc_agi3's `game_action`), and observations may hold images. As there, a state holds the episode so
+far as `prior_messages` + `model_response` + `new_messages` (here, the base env's), in the env's
+message format; `arc_agi3.context.get_messages_from_state` turns them into the policy's context. Each
+earlier action is an assistant turn with its thought, in a thought style:
 - "commentary": the thought as the turn's text, before the tool call
 - "tagged": the same, inside <thought> tags
 - "thinking": the thought as the model's native thinking
@@ -25,14 +26,13 @@ and each earlier action as an assistant turn with its thought, in a thought styl
 Example:
     >>> env = AsyncActPrmEnvWithBaseEnv(base_env=ArcAgi3SimpleEnv(), demonstrations={...})
     >>> state = env.reset(sample_id=0)
-    >>> while True:  # state.messages: the context; state.action_target: the action to explain
+    >>> while True:  # get_messages_from_state(state): the context; state.action_target: the action to explain
     ...     result = env.step(current_state=state, thought="I'll call ACTION1 to see what moves.")
     ...     state = result.state
     ...     if result.done:
     ...         break
 """
 
-import copy
 import importlib
 import json
 import logging
@@ -42,7 +42,7 @@ from typing import Any
 from pydantic import ConfigDict, Field
 
 from ...llm_handlers.types import ActionFromLLM
-from ..arc_agi3.context import THOUGHT_STYLES, ChatContext, get_thought_parts
+from ..arc_agi3.context import THOUGHT_STYLES, get_messages_from_state, get_thought_parts
 from ..base import Environment
 from ..types import EnvironmentState, EnvironmentStepResult
 
@@ -68,9 +68,7 @@ class ActPrmBaseEnvState(EnvironmentState):
     action_step_id: int  # the next action's index in `action_trajectory`
     action_target: dict[str, Any] | None  # the next action to explain (None: done)
     thoughts: list[str] = Field(default_factory=list)  # this episode's thoughts so far, one per action
-    messages: list[dict[str, Any]] = Field(default_factory=list, exclude=True, repr=False)  # the policy's context
-    base_env_state: Any = Field(default=None, exclude=True, repr=False)  # the base env's state (images, frames)
-    context: Any = Field(default=None, exclude=True, repr=False)  # the ChatContext behind `messages`
+    base_env_state: Any = Field(default=None, exclude=True, repr=False)  # the base env's state (e.g., its frame)
 
 
 class ActPrmBaseEnvStepResult(EnvironmentStepResult):
@@ -121,7 +119,8 @@ class AsyncActPrmEnvWithBaseEnv(Environment):
                 episode boundary to at most this many actions; None: no cut).
             thought_style (str): How a thought appears before its action: "commentary", "tagged" or
                 "thinking".
-            keep_images (int): Observations that keep their images, newest first.
+            keep_images (int): Observations that keep their images, newest first, in the policy's
+                context (`get_messages`).
             tool_name (str): The base env's tool for actions.
             split (str): The split to draw demonstrations from (the base env's split of the same name).
         """
@@ -152,20 +151,20 @@ class AsyncActPrmEnvWithBaseEnv(Environment):
         logger.info("act_prm_base_env: %s demonstrations", {s: len(d) for s, d in datasets.items()})
         return datasets
 
-    def _get_state(self, demonstration_id: int, episode_index: int, base_env_state: Any, context: ChatContext,
-                   action_step_id: int, thoughts: list[str], timestep: int,
-                   metadata: dict[str, Any] | None = None) -> ActPrmBaseEnvState:
+    def _get_state(self, demonstration_id: int, episode_index: int, base_env_state: Any, action_step_id: int,
+                   thoughts: list[str], timestep: int, metadata: dict[str, Any] | None = None) -> ActPrmBaseEnvState:
         """
-        Return the state before an episode's action `action_step_id`, with a snapshot of the context.
+        Return the state before an episode's action `action_step_id`: the base env's messages so far,
+        and the next demonstrated action.
         """
         demo = self.datasets[self.split][demonstration_id]
         trajectory = demo["episodes"][episode_index]
         return ActPrmBaseEnvState(
-            system_prompt=context.system_prompt,
+            system_prompt=base_env_state.system_prompt,
+            prior_messages=list(base_env_state.prior_messages or []),
+            model_response=base_env_state.model_response,
             new_messages=list(base_env_state.new_messages),
-            model_response=None,
-            prior_messages=[],
-            tools=context.tools,
+            tools=base_env_state.tools,
             sample_id=base_env_state.sample_id,
             generation_id=base_env_state.generation_id,
             batch_id=base_env_state.batch_id,
@@ -180,26 +179,28 @@ class AsyncActPrmEnvWithBaseEnv(Environment):
             action_step_id=action_step_id,
             action_target=trajectory[action_step_id] if action_step_id < len(trajectory) else None,
             thoughts=list(thoughts),
-            messages=copy.deepcopy(context.messages),
             base_env_state=base_env_state,
-            context=context,
         )
 
-    def _start_episode(self, base_sample_id: int, session_id: str, generation_id: int, batch_id: int) -> tuple[Any, ChatContext]:
+    def _start_episode(self, base_sample_id: int, session_id: str, generation_id: int, batch_id: int) -> Any:
         """
-        Start a base env episode in the demonstration's session, with a fresh context.
+        Start a base env episode in the demonstration's session (a fresh context).
         """
         with self._lock:
             self.base_env.split = self.split
-            base_env_state = self.base_env.reset(sample_id=base_sample_id, generation_id=generation_id,
-                                                 batch_id=batch_id, session_id=session_id)
-        context = ChatContext(keep_images=self.keep_images, keep_thinking=self.thought_style == "thinking",
-                              tool_name=self.tool_name)
-        context.start(base_env_state)
-        return base_env_state, context
+            return self.base_env.reset(sample_id=base_sample_id, generation_id=generation_id, batch_id=batch_id,
+                                       session_id=session_id)
 
     def _session_id(self, demo: dict[str, Any], generation_id: int, batch_id: int) -> str:
         return f"{demo['session_id']}/{generation_id}/{batch_id}"
+
+    def get_messages(self, state: ActPrmBaseEnvState) -> list[dict[str, Any]]:
+        """
+        Return the policy's context at a state (no system prompt or tools), with this env's
+        `keep_images` and the thought style's thinking.
+        """
+        return get_messages_from_state(state, keep_images=self.keep_images,
+                                       keep_thinking=self.thought_style == "thinking", tool_name=self.tool_name)
 
     # -----
     # Reset
@@ -214,9 +215,8 @@ class AsyncActPrmEnvWithBaseEnv(Environment):
         with self._lock:
             self.base_env.split = self.split
             start = self.base_env.get_start_samples()[demo["start"]]
-        base_env_state, context = self._start_episode(start, self._session_id(demo, generation_id, batch_id),
-                                                      generation_id, batch_id)
-        return self._get_state(demonstration_id, 0, base_env_state, context, 0, [], 0)
+        base_env_state = self._start_episode(start, self._session_id(demo, generation_id, batch_id), generation_id, batch_id)
+        return self._get_state(demonstration_id, 0, base_env_state, 0, [], 0)
 
     async def reset_async(self, **kwargs: Any) -> ActPrmBaseEnvState:
         return self.reset(**kwargs)
@@ -261,13 +261,16 @@ class AsyncActPrmEnvWithBaseEnv(Environment):
         demo = self.datasets[self.split][current_state.demonstration_id]
         step_id, args = current_state.action_step_id, current_state.action_target
         call_id = f"call_{step_id}"
-        context: ChatContext = current_state.context
-        context.add_reply({"role": "assistant", "content": get_thought_parts(thought, self.thought_style) if thought else [],
-                           "tool_calls": [get_tool_call(self.tool_name, args, call_id)]})
+        reply = {"role": "assistant", "content": get_thought_parts(thought, self.thought_style) if thought else [],
+                 "tool_calls": [get_tool_call(self.tool_name, args, call_id)]}
         call = ActionFromLLM(role="assistant", type="function_call", name=self.tool_name, arguments=args, call_id=call_id)
-        with self._lock:
-            base_result = self.base_env.step(parsed_actions=[call], current_state=current_state.base_env_state)
-        context.observe(base_result.state)
+        model_response = current_state.model_response or []
+        current_messages = [*current_state.prior_messages,
+                            *([model_response] if isinstance(model_response, dict) else model_response),
+                            *current_state.new_messages]
+        with self._lock:  # The base env's next state: prior_messages = current_messages, model_response = [reply]
+            base_result = self.base_env.step(parsed_actions=[call], current_state=current_state.base_env_state,
+                                             model_response=[reply], current_messages=current_messages)
 
         step_id += 1
         thoughts = [*current_state.thoughts, thought]
@@ -279,7 +282,7 @@ class AsyncActPrmEnvWithBaseEnv(Environment):
 
         if not base_result.done and episode_left:  # Next action of this episode
             state = self._get_state(current_state.demonstration_id, current_state.episode_index, base_result.state,
-                                    context, step_id, thoughts, timestep, metadata)
+                                    step_id, thoughts, timestep, metadata)
             return ActPrmBaseEnvStepResult(state=state, reward=reward, done=False, truncated=False, info=metadata, base_result=base_result)
 
         if base_result.done != (not episode_left):  # The demonstration and the base env disagree on the episode's end
@@ -289,10 +292,10 @@ class AsyncActPrmEnvWithBaseEnv(Environment):
         next_episode = current_state.episode_index + 1
         next_sample_id = base_result.state.next_sample_id
         if base_result.done and not episode_left and next_episode < len(demo["episodes"]) and next_sample_id is not None:
-            base_env_state, context = self._start_episode(next_sample_id, session_id, current_state.generation_id,
-                                                          current_state.batch_id)
-            state = self._get_state(current_state.demonstration_id, next_episode, base_env_state, context, 0, [],
-                                    timestep, {**metadata, "new_episode": True})
+            base_env_state = self._start_episode(next_sample_id, session_id, current_state.generation_id,
+                                                 current_state.batch_id)
+            state = self._get_state(current_state.demonstration_id, next_episode, base_env_state, 0, [], timestep,
+                                    {**metadata, "new_episode": True})
             return ActPrmBaseEnvStepResult(state=state, reward=reward, done=False, truncated=False, info=metadata, base_result=base_result)
 
         # The demonstration is over
@@ -300,6 +303,6 @@ class AsyncActPrmEnvWithBaseEnv(Environment):
             with self._lock:
                 self.base_env.close_session(base_result.state)
         state = self._get_state(current_state.demonstration_id, current_state.episode_index, base_result.state,
-                                context, step_id, thoughts, timestep, {**metadata, "done": True})
+                                step_id, thoughts, timestep, {**metadata, "done": True})
         state.action_target = None
         return ActPrmBaseEnvStepResult(state=state, reward=reward, done=True, truncated=False, info=metadata, base_result=base_result)
