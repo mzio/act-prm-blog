@@ -67,8 +67,9 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--eval_max_actions", type=int, default=75,
                         help="With --state_source env: most actions scored per eval playthrough (one per test game)")
     parser.add_argument("--env_config", default="configs/environments/act_prm/arc_agi3_simple.yaml")
-    parser.add_argument("--max_demo_actions", type=int, default=200,
-                        help="With --state_source env: cut each playthrough at a level boundary to at most this many actions")
+    parser.add_argument("--max_demo_actions", type=int, default=None,
+                        help="With --state_source env: cut each playthrough at a level boundary to at most this many "
+                             "actions (default: no cut, every level the human completed)")
     parser.add_argument("--action_note", action=argparse.BooleanOptionalAction, default=True,
                         help="Ask for first-person commentary that names actions by their tool names (--no-action_note: off)")
     parser.add_argument("--datums_per_call", type=int, default=64)

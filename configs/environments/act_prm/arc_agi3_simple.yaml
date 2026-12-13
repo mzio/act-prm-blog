@@ -23,7 +23,7 @@ base_env_kwargs:
 demonstrations:
   name: "arc_human_playthroughs"
   path: "data/arc_human_traces/levels.jsonl"
-  max_actions: 200             # cut each playthrough at a level boundary to <= 200 actions
+  max_actions: null            # every level the human completed (an int cuts each playthrough at a level boundary)
 
 thought_style: "commentary"    # commentary | tagged | thinking
 keep_images: 2
