@@ -74,7 +74,7 @@ def get_args() -> argparse.Namespace:
                         help="With --state_source env: cut each playthrough at a level boundary to at most this many "
                              "actions (default: no cut, every level the human completed)")
     parser.add_argument("--action_note", action=argparse.BooleanOptionalAction, default=True,
-                        help="Ask for first-person commentary that names actions by their tool names (--no-action_note: off)")
+                        help="Ask for first-person commentary that says what the next action does and why, without tool names (--no-action_note: off)")
     parser.add_argument("--datums_per_call", type=int, default=64)
     parser.add_argument("--eval_every", type=int, default=10)
     parser.add_argument("--eval_max_steps", type=int, default=30, help="Most actions scored per eval trace")

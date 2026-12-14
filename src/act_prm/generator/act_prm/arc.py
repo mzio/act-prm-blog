@@ -154,8 +154,9 @@ class ArcActPrmLLM(TinkerMultimodalLLM):
         thought_lead (str): The words that open every sampled thought (`THINKING_LEAD` for "thinking",
             none otherwise); they are part of the thought.
         action_note (bool): Whether every prompt's system prompt ends with the action note (first-person
-            commentary that names actions by their tool names: `ACTION_NOTE_TOOLS` with "tools",
-            `ACTION_NOTE` with "game_action"), and the reflect request asks for the same.
+            commentary that says what the next action does and why, without tool names:
+            `ACTION_NOTE_TOOLS` with "tools", `ACTION_NOTE` with "game_action"), and the reflect
+            request asks for the same.
         action_format (str): "tools" (each game action is its own tool) or "game_action" (one tool
             for every action, as in the stored traces).
     """
@@ -305,16 +306,17 @@ REFLECT_REQUEST = (
     "last action, or that nothing did), then why this action is the next step. Refer to cells by "
     "(x, y) and colors by what you see."
 )
-# The reflect request with `action_note`: first-person commentary that names actions by their tools'
-# names (ACTION1, ACTION6 at (x, y)), not as clicks or key presses
+# The reflect request with `action_note`: first-person commentary, written before the action, that
+# says in plain words what the action does and why, without its tool name (a thought that only echoes
+# "I'll call ACTION4" carries no reasoning)
 REFLECT_REQUEST_NOTE = (
-    "Your next action was:\n{action}\n\n"
-    "Write the commentary you write right before taking this action, in the first person (\"I\"), as "
-    "a plan: the action has not happened yet. Older frames are hidden from you, so your commentary is "
-    "your only record of them. In one to three short sentences: first note what the latest frame "
-    "shows that matters (what your last action changed, or that nothing changed), then which action "
-    "you will take next and why (e.g., \"I'll call ACTION1 again to ...\"). Name actions by their "
-    "tool names (e.g., ACTION1, or ACTION6 at (x, y)), not as clicks or key presses."
+    "The action you are about to take next is:\n{action}\n\n"
+    "It has not happened yet. Write the commentary you write right before taking it, in the first "
+    "person (\"I\"). Older frames are hidden from you, so your commentary is your only record of them. "
+    "In one to three short sentences: first note what the latest frame shows that matters (what your "
+    "previous action changed, or that nothing changed), then what you want to achieve next and why. "
+    "Say what you will do in plain words (e.g., move the marker down, or try the gray cell), not by "
+    "tool names (e.g., ACTION1, ACTION6)."
 )
 
 

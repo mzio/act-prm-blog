@@ -149,24 +149,29 @@ OFFICIAL_ACTION_NOTE = (
 )
 
 # Tell the policy how to narrate (`ArcActPrmLLM(action_note=True)`): its text before a tool call is
-# first-person commentary that cannot act, and names actions by their tools' names
+# first-person commentary that cannot act, and says in plain words what the next action does and why,
+# without its tool name (a commentary that only echoes "I'll call ACTION4" carries no reasoning)
+_COMMENTARY_EXAMPLES = (
+    "For example: \"The blue square slid one row up and now sits beside the red circle, so next I want "
+    "to move it right onto the circle\", or \"Nothing changed when I tried the gray cell, so I want to "
+    "try the larger gray block below it instead\"."
+)
 ACTION_NOTE = (
     "\n\n## Commentary and actions\n\n"
-    "Before each `game_action` call, write a short commentary in the first person. The commentary "
-    "itself cannot act: describing a click or a key press does nothing. The only way to act is to call "
-    "`game_action` with one of the available actions in its schema. So refer to actions by their "
-    "schema names, not as clicks or key presses: for example, \"ACTION1 moved the blue square up one "
-    "row, so I'll call ACTION1 again to bring it to the red circle\", or \"I'll try ACTION6 at "
-    "(12, 40) to see whether the gray cell there responds\"."
+    "Before each `game_action` call, write a short commentary in the first person: what the latest "
+    "frame shows that matters (what your last action changed, or that nothing changed), then what you "
+    "want your next action to achieve and why. The commentary itself cannot act: the only way to act "
+    "is to call `game_action`. Say what you will do in plain words (e.g., move the marker down, or try "
+    "the gray cell), not by the actions' schema names (ACTION1, ACTION6). " + _COMMENTARY_EXAMPLES
 )
 # The same note for the per-action tools (`TASK_PROMPT_TEMPLATE_TOOLS`): each action is its own tool
 ACTION_NOTE_TOOLS = (
     "\n\n## Commentary and actions\n\n"
-    "Before each action, write a short commentary in the first person. The commentary itself cannot "
-    "act: describing a click or a key press does nothing. The only way to act is to call one of the "
-    "declared action tools. So refer to actions by their tool names, not as clicks or key presses: for "
-    "example, \"ACTION1 moved the blue square up one row, so I'll call ACTION1 again to bring it to "
-    "the red circle\", or \"I'll try ACTION6 at (12, 40) to see whether the gray cell there responds\"."
+    "Before each action, write a short commentary in the first person: what the latest frame shows "
+    "that matters (what your last action changed, or that nothing changed), then what you want your "
+    "next action to achieve and why. The commentary itself cannot act: the only way to act is to call "
+    "one of the declared action tools. Say what you will do in plain words (e.g., move the marker "
+    "down, or try the gray cell), not by the tools' names (ACTION1, ACTION6). " + _COMMENTARY_EXAMPLES
 )
 
 # Store this in place of the frames when `record_frames` is off. The policy's prompt gets the real
