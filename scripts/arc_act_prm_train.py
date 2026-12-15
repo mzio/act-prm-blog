@@ -42,7 +42,7 @@ from dotenv import load_dotenv
 
 from act_prm.environments.arc_agi3.human_traces import TEST_GAMES, get_splits, load_traces
 from act_prm.generator.act_prm.arc import (ArcActPrmLLM, e_step_env, e_step_trace, eval_env, eval_trace, sft_env, names_action, play_game, sft_trace, summarize_eval,
-                                       uses_schema_names)
+                                       uses_schema_names, WEIGHTINGS)
 from act_prm.trainer.trainers.tinker import get_client
 
 logger = logging.getLogger("arc_act_prm")
@@ -63,6 +63,12 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--thought_style", choices=["tagged", "commentary", "thinking"], default="commentary",
                         help="A thought as a <thought> text, untagged commentary, or the native thinking")
     parser.add_argument("--max_thought_tokens", type=int, default=96)
+    parser.add_argument("--weighting", choices=list(WEIGHTINGS), default="penalty",
+                        help="How the E-step weighs a group's thoughts: the per-token mean p(a | s, z) minus a length "
+                             "penalty (penalty), the joint p(a | s, z) (joint), or importance weights for the posterior "
+                             "p(z | s, a): p(z | s) p(a | s, z) / q(z | s, a) (importance). With --state_source env")
+    parser.add_argument("--iw_temperature", type=float, default=1.0,
+                        help="With --weighting importance: divide the log weights by this (1: the exact weights)")
     parser.add_argument("--state_source", choices=["traces", "env"], default="env",
                         help="Samples: whole human playthroughs walked level by level through the simple ARC env, with "
                              "each action its own tool (env: AsyncActPrmEnvWithBaseEnv over ArcAgi3SimpleEnv), or level "
@@ -70,6 +76,8 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--eval_max_actions", type=int, default=75,
                         help="With --state_source env: most actions scored per eval playthrough (one per test game)")
     parser.add_argument("--env_config", default="configs/environments/act_prm/arc_agi3_simple.yaml")
+    parser.add_argument("--max_demo_levels", type=int, default=None,
+                        help="With --state_source env: keep at most each playthrough's first this many levels (1: level 1 only)")
     parser.add_argument("--max_demo_actions", type=int, default=None,
                         help="With --state_source env: cut each playthrough at a level boundary to at most this many "
                              "actions (default: no cut, every level the human completed)")
@@ -209,6 +217,7 @@ def main() -> None:
         env_cfg = OmegaConf.load(args.env_config)
         env_cfg.thought_style = args.thought_style
         env_cfg.demonstrations.max_actions = args.max_demo_actions
+        env_cfg.demonstrations.max_levels = args.max_demo_levels
         act_prm_env = load_env(**env_cfg)
         train = [SimpleNamespace(game=d["game"], guid=d["guid"], level=0, index=i, actions=[a for e in d["episodes"] for a in e])
                  for i, d in enumerate(act_prm_env.datasets["train"])]
@@ -259,7 +268,8 @@ def main() -> None:
             fn = lambda t: sft_trace(llm, t)  # noqa: E731
         elif act_prm_env is not None:  # Walk the simple env along a human playthrough
             fn = lambda t: e_step_env(llm, act_prm_env, t.index, group_size=args.group_size,  # noqa: E731
-                                      max_thought_tokens=args.max_thought_tokens)
+                                      max_thought_tokens=args.max_thought_tokens, weighting=args.weighting,
+                                      iw_temperature=args.iw_temperature)
         else:
             fn = lambda t: e_step_trace(llm, t, group_size=args.group_size, max_thought_tokens=args.max_thought_tokens)  # noqa: E731
         with ThreadPoolExecutor(args.workers) as pool:
@@ -290,6 +300,9 @@ def main() -> None:
                 "likelihood_mean": float(np.mean([np.mean(r.likelihoods) for r in steps])),
                 "likelihood_best": float(np.mean([max(r.likelihoods) for r in steps])),
                 "weight_max": float(np.mean([max(r.weights) for r in steps])),
+                "weight_ess": float(np.mean([1.0 / np.sum(np.square(r.weights)) for r in steps])),
+                "p_action_joint": float(np.mean([np.exp(x) for r in steps for x in r.log_p_action])),
+                "p_action_joint_best": float(np.mean([np.exp(r.log_p_action[r.best]) for r in steps])),
                 "names_action": float(np.mean([names_action(z, r.action) for r in steps for z in r.thoughts])),
                 "best_names_action": float(np.mean([names_action(r.thoughts[r.best], r.action) for r in steps])),
                 "schema_names": float(np.mean([uses_schema_names(z) for r in steps for z in r.thoughts])),
@@ -300,7 +313,8 @@ def main() -> None:
                         "step": step + 1, "game": trace.game, "level": trace.level if r.level is None else r.level,
                         "guid": trace.guid, "t": r.t, "action": r.action,
                         "thoughts": r.thoughts, "likelihoods": r.likelihoods, "rewards": r.rewards,
-                        "weights": r.weights, "best": r.best})
+                        "weights": r.weights, "best": r.best, "log_p_action": r.log_p_action,
+                        "log_p_thought": r.log_p_thought, "log_q_thought": r.log_q_thought})
         else:
             metrics["likelihood_mean"] = float(np.mean([r.no_thought_likelihood for r in steps]))
         append_jsonl(os.path.join(out_dir, "metrics.jsonl"), metrics)

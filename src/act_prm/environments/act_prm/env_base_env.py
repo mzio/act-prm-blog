@@ -131,8 +131,9 @@ class AsyncActPrmEnvWithBaseEnv(Environment):
                 (`next_sample_id`). If it has `close_session(state)`, we call it when a demonstration
                 ends.
             demonstrations (dict[str, Any]): Which demonstrations to load: `name` (a key of
-                `DEMONSTRATION_LOADERS`), `path`, and `max_actions` (cut each demonstration at an
-                episode boundary to at most this many actions; None: no cut).
+                `DEMONSTRATION_LOADERS`), `path`, `max_actions` (cut each demonstration at an
+                episode boundary to at most this many actions; None: no cut), and `max_levels` (keep
+                at most each demonstration's first this many episodes; None: all).
             thought_style (str): How a thought appears before its action: "commentary", "tagged" or
                 "thinking".
             keep_images (int): Observations that keep their images, newest first, in the policy's
@@ -158,7 +159,8 @@ class AsyncActPrmEnvWithBaseEnv(Environment):
         """
         module_name, function_name = DEMONSTRATION_LOADERS[self.demonstrations["name"]].split(":")
         load = getattr(importlib.import_module(module_name), function_name)
-        demos = load(self.demonstrations["path"], self.demonstrations.get("max_actions"))
+        demos = load(self.demonstrations["path"], self.demonstrations.get("max_actions"),
+                     max_levels=self.demonstrations.get("max_levels"))
         datasets = {}
         for split in self.base_env.datasets:
             self.base_env.split = split

@@ -363,6 +363,27 @@ def em_weights(rewards: list[float]) -> np.ndarray:
     return clamped / clamped.sum() if clamped.sum() > 0 else np.full(len(rewards), 1.0 / len(rewards))
 
 
+# How the E-step weighs a group's thoughts (`e_step_action(weighting=...)`):
+# - "penalty": the per-token mean action probability, minus the length penalty, clamped and normalized
+#   (`em_weights`). The mean over the action's ~20-30 tokens, most of them the tool call's fixed format,
+#   is about p(choice)^(1/n), so it sits near 1 and the weights near uniform
+# - "joint": p(a | s, z), the product over the action's tokens, normalized
+# - "importance": the posterior p(z | s, a) ∝ p(z | s) p(a | s, z), sampled from the reflect prompt
+#   q(z | s, a), so w ∝ p(z | s) p(a | s, z) / q(z | s, a), normalized (self-normalized importance
+#   sampling). p(z | s) is the policy's logprob of the thought given the state (datum A's thought
+#   tokens); q is the sampling logprob. `iw_temperature` divides log w (1: the exact weights)
+WEIGHTINGS = ("penalty", "joint", "importance")
+
+
+def normalize_log_weights(log_weights: list[float]) -> np.ndarray:
+    """
+    Return softmax(log_weights): weights in log space, normalized over the group.
+    """
+    log_w = np.array(log_weights, dtype=np.float64)
+    w = np.exp(log_w - log_w.max())
+    return w / w.sum()
+
+
 @dataclass
 class StepRecord:
     """
@@ -378,6 +399,9 @@ class StepRecord:
     best: int
     no_thought_likelihood: float | None = None
     level: int | None = None  # the level (0-indexed), for a demonstration that spans several
+    log_p_action: list[float] = field(default_factory=list)  # log p(a | s, z): the action's summed logprobs
+    log_p_thought: list[float] = field(default_factory=list)  # log p(z | s): the thought's, under the policy
+    log_q_thought: list[float] = field(default_factory=list)  # log q(z | s, a): the thought's sampling logprobs
     datums: list[tinker.Datum] = field(default_factory=list, repr=False)
     datum_kinds: list[str] = field(default_factory=list)
 
@@ -421,10 +445,12 @@ def score_actions(llm: ArcActPrmLLM, prompt: tinker.ModelInput, turns: list[list
 
 def e_step_action(llm: ArcActPrmLLM, system_prompt: str, tools: list[dict[str, Any]], messages: list[dict[str, Any]],
                   args: dict[str, Any], t: int, group_size: int = 4, train_targets: str = "both",
-                  temperature: float = 1.0, max_thought_tokens: int = MAX_THOUGHT_TOKENS) -> StepRecord:
+                  temperature: float = 1.0, max_thought_tokens: int = MAX_THOUGHT_TOKENS,
+                  weighting: str = "penalty", iw_temperature: float = 1.0) -> StepRecord:
     """
     Run the E-step for one demonstrated action after a state's messages: sample thoughts from the
-    action-first prompt, score p(action | state, thought), and build the weighted datums.
+    action-first prompt, score p(action | state, thought), and build the datums, weighted per
+    `weighting` (see `WEIGHTINGS`).
     """
     reflect = get_reflect_prompt_from_messages(llm, system_prompt, tools, messages, args)
     samples = llm.sample_thoughts(reflect, group_size, max_thought_tokens, temperature)
@@ -434,10 +460,24 @@ def e_step_action(llm: ArcActPrmLLM, system_prompt: str, tools: list[dict[str, A
     turns = [llm.thought_tokens(z) + action for z in thoughts]
     likelihoods, turn_logprobs = score_actions(llm, state, turns, len(action))
     lengths = [len(tokens) for _, tokens, _ in samples]
-    rewards = [lik - LENGTH_PENALTY * min(1.0, n / max_thought_tokens) for lik, n in zip(likelihoods, lengths)]
-    weights = em_weights(rewards)
+    num_header = len(llm.thought_header())
+    log_p_action = [float(np.sum(lps[-len(action):])) for lps in turn_logprobs]
+    log_p_thought = [float(np.sum(lps[num_header:-len(action)])) for lps in turn_logprobs]  # Past the shared header
+    log_q_thought = [float(np.sum(lps)) for _, _, lps in samples]
+    if weighting == "penalty":
+        rewards = [lik - LENGTH_PENALTY * min(1.0, n / max_thought_tokens) for lik, n in zip(likelihoods, lengths)]
+        weights = em_weights(rewards)
+    elif weighting == "joint":
+        rewards = log_p_action
+        weights = normalize_log_weights(rewards)
+    elif weighting == "importance":
+        rewards = [p_z + p_a - q_z for p_z, p_a, q_z in zip(log_p_thought, log_p_action, log_q_thought)]
+        weights = normalize_log_weights([r / iw_temperature for r in rewards])
+    else:
+        raise ValueError(f"Unknown weighting {weighting!r}: expected one of {WEIGHTINGS}")
     record = StepRecord(t=t, action=args, thoughts=thoughts, likelihoods=likelihoods, rewards=rewards,
-                        weights=weights.tolist(), best=int(np.argmax(rewards)))
+                        weights=weights.tolist(), best=int(np.argmax(weights)), log_p_action=log_p_action,
+                        log_p_thought=log_p_thought, log_q_thought=log_q_thought)
     for z_turn, lps, w in zip(turns, turn_logprobs, weights):
         record.datums.append(get_datum(llm.append(state, z_turn), len(z_turn), lps, float(w)))
         record.datum_kinds.append("A: thought + action | state")
@@ -467,7 +507,8 @@ def e_step_trace(llm: ArcActPrmLLM, trace: HumanTrace, group_size: int = 4, thou
 
 
 def e_step_env(llm: ArcActPrmLLM, env: Any, sample_id: int, group_size: int = 4, train_targets: str = "both",
-               temperature: float = 1.0, max_thought_tokens: int = MAX_THOUGHT_TOKENS) -> list[StepRecord]:
+               temperature: float = 1.0, max_thought_tokens: int = MAX_THOUGHT_TOKENS, weighting: str = "penalty",
+               iw_temperature: float = 1.0) -> list[StepRecord]:
     """
     Run the E-step over a demonstration in an Act-PRM environment (`AsyncActPrmEnvWithBaseEnv`), e.g.,
     a human playthrough, level by level: play each demonstrated action with its best thought before
@@ -477,7 +518,8 @@ def e_step_env(llm: ArcActPrmLLM, env: Any, sample_id: int, group_size: int = 4,
     while state.action_target is not None:
         messages = get_messages_from_state(state, keep_images=env.keep_images, keep_thinking=env.thought_style == "thinking")
         record = e_step_action(llm, state.system_prompt, state.tools, messages, state.action_target,
-                               state.action_step_id, group_size, train_targets, temperature, max_thought_tokens)
+                               state.action_step_id, group_size, train_targets, temperature, max_thought_tokens,
+                               weighting, iw_temperature)
         record.level = state.episode_index
         records.append(record)
         result = env.step(current_state=state, thought=record.thoughts[record.best],

@@ -24,6 +24,7 @@ demonstrations:
   name: "arc_human_playthroughs"
   path: "data/arc_human_traces/levels.jsonl"
   max_actions: null            # every level the human completed (an int cuts each playthrough at a level boundary)
+  max_levels: null             # every level (1: level 1 only)
 
 thought_style: "commentary"    # commentary | tagged | thinking
 keep_images: 2
